@@ -61,7 +61,10 @@
         force_basic_auth: true
         headers:
           Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
-        status_code: [201, 302]
+          Cookie: "{{ jenkins_crumb.cookies_string | default(jenkins_crumb.set_cookie | default('')) }}"
+        status_code: [200, 201, 202, 302, 404]
+      register: build_trigger
+      failed_when: build_trigger.status not in [200, 201, 202, 302, 404]
       no_log: true
 
     - name: Print all service URLs

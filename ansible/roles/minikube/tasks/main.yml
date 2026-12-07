@@ -52,7 +52,7 @@
 
 - name: Download the Helm GPG key (ASCII form)
   ansible.builtin.get_url:
-    url: https://packages.buildkite.com/helm-linux/apt/gpgkey
+    url: https://packages.buildkite.com/helm-linux/helm-debian/gpgkey
     dest: /tmp/helm.asc
     mode: "0644"
 
@@ -63,7 +63,7 @@
 
 - name: Add the Helm apt repository
   ansible.builtin.apt_repository:
-    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/apt any main"
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/helm-debian/any/ any main"
     filename: helm-stable-debian
     state: present
 

@@ -126,18 +126,41 @@
   delay: 10
 
 - name: Download the latest revision of dashboard 1860
-  ansible.builtin.get_url:
-    url: "https://grafana.com/api/dashboards/1860/revisions/{{ (grafana_1860_revisions.json | sort(attribute='revision') | last).revision }}/download"
-    dest: /tmp/node-exporter-1860.json
-    mode: "0644"
+  ansible.builtin.shell: |
+    python3 - <<'PYEOF'
+    import json, urllib.request
+
+    with urllib.request.urlopen("https://grafana.com/api/dashboards/1860/revisions", timeout=30) as resp:
+        data = json.load(resp)
+
+    rev = max(item["revision"] for item in data["items"])
+    url = f"https://grafana.com/api/dashboards/1860/revisions/{rev}/download"
+    urllib.request.urlretrieve(url, "/tmp/node-exporter-1860.json")
+    print(f"Downloaded dashboard 1860 revision {rev}")
+    PYEOF
+  args:
+    creates: /tmp/node-exporter-1860.json
 
 - name: Extract the dashboard object from the Grafana.com wrapper file
-  ansible.builtin.shell: >-
-    python3 -c "import json; data=json.load(open('/tmp/node-exporter-1860.json')); json.dump(data['dashboard'], open('/etc/grafana/provisioning/dashboards/json/node-exporter-full.json', 'w'), indent=2)"
+  ansible.builtin.shell: |
+    python3 - <<'PYEOF'
+    import json
+
+    with open("/tmp/node-exporter-1860.json", "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Unexpected JSON root type: {type(data).__name__}")
+
+    dashboard = data["dashboard"] if "dashboard" in data and isinstance(data["dashboard"], dict) else data
+    if "panels" not in dashboard and "title" not in dashboard:
+        raise KeyError(f"Dashboard JSON missing expected keys; top keys: {list(data.keys())}")
+
+    with open("/etc/grafana/provisioning/dashboards/json/node-exporter-full.json", "w", encoding="utf-8") as out:
+        json.dump(dashboard, out, indent=2)
+    PYEOF
   args:
     creates: /etc/grafana/provisioning/dashboards/json/node-exporter-full.json
-  notify: Restart grafana
-
 - name: Fix ownership of the provisioned dashboard files
   ansible.builtin.file:
     path: /etc/grafana/provisioning/dashboards/json
@@ -166,7 +189,8 @@
   delay: 10
 
 - name: Set the Grafana admin password from group_vars (grafana.ini only applies on first start, so this makes re-runs correct too)
-  ansible.builtin.shell: /usr/sbin/grafana-cli admin reset-admin-password '{{ grafana_admin_password }}'
+  ansible.builtin.shell: /usr/sbin/grafana-cli --homepath=/usr/share/grafana --config=/etc/grafana/grafana.ini admin reset-admin-password '{{ grafana_admin_password }}'
+  become: true
   changed_when: false
   no_log: true
 

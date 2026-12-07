@@ -37,7 +37,7 @@
   failed_when: false
 
 - name: Install Selenium with --break-system-packages (system-wide, readable by jenkins)
-  ansible.builtin.shell: pip3 install --break-system-packages selenium
+  ansible.builtin.shell: pip3 install --break-system-packages --ignore-installed urllib3 selenium
   when: selenium_import.rc != 0
 
 - name: Check the installed Chrome version

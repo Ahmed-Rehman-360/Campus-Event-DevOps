@@ -14,14 +14,13 @@
 
 - name: Download the Jenkins GPG key (ASCII form)
   ansible.builtin.get_url:
-    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
-    dest: /tmp/jenkins.io-2023.key
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+    dest: /tmp/jenkins.io-2026.key
     mode: "0644"
 
 - name: Convert the Jenkins GPG key to a keyring file
-  ansible.builtin.command: gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2023.key
-  args:
-    creates: /usr/share/keyrings/jenkins-keyring.gpg
+  ansible.builtin.command: gpg --batch --yes --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2026.key
+
 
 - name: Add the Jenkins LTS apt repository
   ansible.builtin.apt_repository:
@@ -204,6 +203,7 @@
     force_basic_auth: true
     headers:
       Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+      Cookie: "{{ jenkins_crumb.set_cookie | default('') }}"
       Content-Type: application/xml
     body: "{{ lookup('template', 'job-config.xml.j2') }}"
     status_code: [200, 201]
@@ -219,6 +219,7 @@
     force_basic_auth: true
     headers:
       Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+      Cookie: "{{ jenkins_crumb.set_cookie | default('') }}"
       Content-Type: application/xml
     body: "{{ lookup('template', 'job-config.xml.j2') }}"
     status_code: [200]

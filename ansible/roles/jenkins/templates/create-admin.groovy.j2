@@ -17,7 +17,7 @@ if (alreadyThere) {
   println("create-admin: user {{ jenkins_admin_user }} already exists, leaving it alone")
 } else {
   def realm = new HudsonPrivateSecurityRealm(false)
-  realm.createAccount('{{ jenkins_admin_user }}', '{{ jenkins_admin_password }}', '{{ jenkins_admin_full_name }}', '{{ jenkins_admin_email }}')
+  realm.createAccount('{{ jenkins_admin_user }}', '{{ jenkins_admin_password }}')
   instance.setSecurityRealm(realm)
   println("create-admin: created user {{ jenkins_admin_user }}")
 }
