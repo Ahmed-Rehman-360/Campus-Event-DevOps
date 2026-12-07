@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: campus
+  labels:
+    app: backend
+spec:
+  replicas: 1
+  # 1 replica only: PHP sessions are files inside this Pod, so a second
+  # replica would lose logins. Do not scale this Deployment without
+  # shared session storage (a later-phase decision, not assumed here).
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      initContainers:
+        - name: fix-uploads
+          image: BACKEND_IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -p /var/www/html/backend/uploads/events
+              /var/www/html/backend/uploads/users
+              /var/www/html/backend/uploads/verification &&
+              chmod 777 /var/www/html/backend/uploads
+              /var/www/html/backend/uploads/events
+              /var/www/html/backend/uploads/users
+              /var/www/html/backend/uploads/verification
+          volumeMounts:
+            - name: uploads
+              mountPath: /var/www/html/backend/uploads
+      containers:
+        - name: backend
+          image: BACKEND_IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9000
+          env:
+            # Service name "db" (brief requirement) + Secret (lab values).
+            - name: DB_HOST
+              value: "db"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: campus-db-secret
+                  key: DB_USER
+            - name: DB_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: campus-db-secret
+                  key: DB_PASS
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: campus-db-secret
+                  key: DB_NAME
+          volumeMounts:
+            - name: uploads
+              mountPath: /var/www/html/backend/uploads
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "250m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+      volumes:
+        - name: uploads
+          hostPath:
+            path: /data/campus-uploads
+            type: DirectoryOrCreate

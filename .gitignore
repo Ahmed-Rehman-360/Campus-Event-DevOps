@@ -1,0 +1,24 @@
+# Terraform / Ansible keys and state — never commit.
+*.pem
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform/*.pem
+terraform/terraform.tfstate*
+terraform/.terraform/
+
+# Ansible secrets: only all.yml.example is committed.
+ansible/group_vars/all.yml
+ansible/group_vars/*.vault
+*.vault
+ansible/*.retry
+
+# Local staging copies (source clone + patched build context).
+source/
+staging/
+
+# OS / editor noise.
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

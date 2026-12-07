@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db
+  namespace: campus
+  labels:
+    app: db
+spec:
+  replicas: 1
+  # Recreate: a second MySQL Pod must never mount the same hostPath data
+  # directory at the same time as the old one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: db
+          image: mysql:5.7
+          args:
+            - "--character-set-server=utf8mb4"
+            - "--collation-server=utf8mb4_unicode_ci"
+            # PHP sets Asia/Karachi; CURDATE() in the app must use the
+            # same calendar day. An offset needs no tz tables in MySQL 5.7.
+            - "--default-time-zone=+05:00"
+          ports:
+            - containerPort: 3306
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: campus-db-secret
+                  key: MYSQL_ROOT_PASSWORD
+            - name: MYSQL_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: campus-db-secret
+                  key: MYSQL_DATABASE
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: db-init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          # First start takes 30-60s (MySQL 5.7 initialisation). The probe
+          # only checks the port; the backend retries through php-fpm
+          # until the DB accepts connections.
+          readinessProbe:
+            tcpSocket:
+              port: 3306
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 12
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "250m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+      volumes:
+        - name: data
+          hostPath:
+            path: /data/campus-mysql
+            type: DirectoryOrCreate
+        - name: db-init
+          configMap:
+            name: campus-db-init
