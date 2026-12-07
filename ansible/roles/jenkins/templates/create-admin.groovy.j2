@@ -1,0 +1,27 @@
+// Managed by Ansible (jenkins role). Runs from init.groovy.d on every
+// Jenkins start. If the admin user already exists in the current
+// security realm, it is left alone (a password changed in the UI is
+// NOT overwritten). Otherwise a new private realm is created with the
+// admin user from group_vars/all.yml. Authorisation is
+// full-control-once-logged-in with anonymous read disabled.
+// Note: the password in all.yml must not contain a single quote ('),
+// because it is placed inside a Groovy single-quoted string here.
+import jenkins.model.Jenkins
+import hudson.security.HudsonPrivateSecurityRealm
+import hudson.security.FullControlOnceLoggedInAuthorizationStrategy
+
+def instance = Jenkins.getInstance()
+def current = instance.getSecurityRealm()
+def alreadyThere = (current instanceof HudsonPrivateSecurityRealm) && (current.getAllUsers().find { it.id == '{{ jenkins_admin_user }}' } != null)
+if (alreadyThere) {
+  println("create-admin: user {{ jenkins_admin_user }} already exists, leaving it alone")
+} else {
+  def realm = new HudsonPrivateSecurityRealm(false)
+  realm.createAccount('{{ jenkins_admin_user }}', '{{ jenkins_admin_password }}', '{{ jenkins_admin_full_name }}', '{{ jenkins_admin_email }}')
+  instance.setSecurityRealm(realm)
+  println("create-admin: created user {{ jenkins_admin_user }}")
+}
+def strategy = new FullControlOnceLoggedInAuthorizationStrategy()
+strategy.setAllowAnonymousRead(false)
+instance.setAuthorizationStrategy(strategy)
+instance.save()

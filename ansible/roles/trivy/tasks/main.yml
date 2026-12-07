@@ -1,0 +1,36 @@
+---
+# trivy: vulnerability scanner for container images, installed from
+# Aqua Security's own apt repository. It is used by the Jenkinsfile in
+# Phase 4 to scan the backend and frontend images before they are
+# loaded into Minikube. No daemon or service is involved.
+- name: Download the Trivy GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://aquasecurity.github.io/trivy-repo/deb/public.key
+    dest: /tmp/trivy-public.key
+    mode: "0644"
+
+- name: Convert the Trivy GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /usr/share/keyrings/trivy-keyring.gpg /tmp/trivy-public.key
+  args:
+    creates: /usr/share/keyrings/trivy-keyring.gpg
+
+- name: Add the Trivy apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/trivy-keyring.gpg] https://aquasecurity.github.io/trivy-repo/deb noble main"
+    filename: trivy
+    state: present
+
+- name: Install Trivy
+  ansible.builtin.apt:
+    name: trivy
+    state: present
+    update_cache: true
+
+- name: Check the Trivy version
+  ansible.builtin.command: trivy --version
+  register: trivy_version
+  changed_when: false
+
+- name: Show the Trivy version
+  ansible.builtin.debug:
+    var: trivy_version.stdout_lines

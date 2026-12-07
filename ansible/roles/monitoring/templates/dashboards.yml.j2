@@ -1,0 +1,15 @@
+# Managed by Ansible (monitoring role). File-based dashboard
+# provider: every JSON file in the json/ directory below is loaded
+# into the "Campus" folder in Grafana on start (and reloaded every
+# 10 seconds when a file changes).
+apiVersion: 1
+providers:
+  - name: Campus Dashboards
+    orgId: 1
+    folder: Campus
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json

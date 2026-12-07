@@ -1,0 +1,226 @@
+---
+# jenkins: Java 21, Jenkins LTS from the official repository, setup
+# wizard disabled (the admin user is created by a Groovy init script),
+# plugins via jenkins-plugin-cli (with a plugin-manager JAR fallback),
+# docker-group + sudoers access for the jenkins user, and a Pipeline
+# job created through the Jenkins API. The first build itself is
+# triggered by site.yml post_tasks, after every role has run.
+# Plugin list: the six plugins in the brief, plus plain-credentials,
+# which the sonar-token String credential in the sonarqube role needs.
+- name: Install Java 21
+  ansible.builtin.apt:
+    name: openjdk-21-jdk
+    state: present
+
+- name: Download the Jenkins GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
+    dest: /tmp/jenkins.io-2023.key
+    mode: "0644"
+
+- name: Convert the Jenkins GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2023.key
+  args:
+    creates: /usr/share/keyrings/jenkins-keyring.gpg
+
+- name: Add the Jenkins LTS apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/jenkins-keyring.gpg] https://pkg.jenkins.io/debian-stable binary/"
+    filename: jenkins
+    state: present
+
+- name: Install Jenkins LTS
+  ansible.builtin.apt:
+    name: jenkins
+    state: present
+    update_cache: true
+
+- name: Stop Jenkins while the init script and JVM options are installed
+  ansible.builtin.systemd:
+    name: jenkins
+    state: stopped
+  failed_when: false
+
+- name: Install the systemd override (JVM options, wizard disabled)
+  ansible.builtin.template:
+    src: jenkins-override.conf.j2
+    dest: /etc/systemd/system/jenkins.service.d/override.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Install the admin-user Groovy init script (runs once per start, skips if the user exists)
+  ansible.builtin.template:
+    src: create-admin.groovy.j2
+    dest: /var/lib/jenkins/init.groovy.d/create-admin.groovy
+    owner: jenkins
+    group: jenkins
+    mode: "0644"
+
+- name: Add jenkins to the docker group
+  ansible.builtin.user:
+    name: jenkins
+    groups: docker
+    append: true
+
+- name: Grant jenkins passwordless sudo as ubuntu (pipelines run kubectl/minikube this way)
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/jenkins-ubuntu
+    content: "jenkins ALL=(ubuntu) NOPASSWD: ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+
+- name: Apply the systemd override and start Jenkins
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start Jenkins (enabled on boot)
+  ansible.builtin.systemd:
+    name: jenkins
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for Jenkins to answer on port 8080
+  ansible.builtin.uri:
+    url: http://localhost:8080/login
+    status_code: [200, 403]
+  register: jenkins_first_start
+  until: jenkins_first_start.status in [200, 403]
+  retries: 12
+  delay: 10
+
+- name: Check whether jenkins-plugin-cli is available
+  ansible.builtin.command: command -v jenkins-plugin-cli
+  register: plugin_cli_check
+  changed_when: false
+  failed_when: false
+
+- name: Stop Jenkins while plugins are installed
+  ansible.builtin.systemd:
+    name: jenkins
+    state: stopped
+
+- name: Install Jenkins plugins with jenkins-plugin-cli (resolves dependencies)
+  ansible.builtin.shell: >-
+    jenkins-plugin-cli --plugins git workflow-aggregator github
+    credentials-binding plain-credentials sonar timestamper
+    --plugin-download-directory /var/lib/jenkins/plugins
+  become: true
+  become_user: jenkins
+  become_flags: "-H"
+  environment:
+    HOME: /var/lib/jenkins
+    JENKINS_HOME: /var/lib/jenkins
+  when: plugin_cli_check.rc == 0
+  register: plugin_cli_result
+
+- name: Download the plugin-manager JAR (fallback, only if jenkins-plugin-cli is missing)
+  ansible.builtin.get_url:
+    url: https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/2.13.1/jenkins-plugin-manager-2.13.1.jar
+    dest: /tmp/jenkins-plugin-manager.jar
+    mode: "0644"
+  when: plugin_cli_check.rc != 0
+
+- name: Find the Jenkins war file (fallback plugin install needs it)
+  ansible.builtin.shell: ls /usr/share/java/jenkins.war /usr/share/jenkins/jenkins.war 2>/dev/null | head -1
+  register: jenkins_war
+  changed_when: false
+  when: plugin_cli_check.rc != 0
+
+- name: Install Jenkins plugins with the plugin-manager JAR (fallback)
+  ansible.builtin.shell: >-
+    java -jar /tmp/jenkins-plugin-manager.jar --war {{ jenkins_war.stdout | trim }}
+    --plugin-download-directory /var/lib/jenkins/plugins
+    --plugins git workflow-aggregator github credentials-binding
+    plain-credentials sonar timestamper
+  become: true
+  become_user: jenkins
+  become_flags: "-H"
+  environment:
+    HOME: /var/lib/jenkins
+    JENKINS_HOME: /var/lib/jenkins
+  when: plugin_cli_check.rc != 0
+
+- name: Fix ownership of the Jenkins plugin directory
+  ansible.builtin.file:
+    path: /var/lib/jenkins/plugins
+    owner: jenkins
+    group: jenkins
+    recurse: true
+    state: directory
+
+- name: Start Jenkins with the new plugins
+  ansible.builtin.systemd:
+    name: jenkins
+    state: started
+
+- name: Wait for Jenkins to answer again after the plugin restart
+  ansible.builtin.uri:
+    url: http://localhost:8080/login
+    status_code: [200, 403]
+  register: jenkins_second_start
+  until: jenkins_second_start.status in [200, 403]
+  retries: 12
+  delay: 10
+
+- name: Verify the admin user can authenticate (proves the Groovy init script ran)
+  ansible.builtin.uri:
+    url: http://localhost:8080/me/api/json
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    status_code: [200]
+  no_log: true
+
+- name: Get Jenkins CSRF crumb for job creation
+  ansible.builtin.uri:
+    url: http://localhost:8080/crumbIssuer/api/json
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    return_content: true
+  register: jenkins_crumb
+  no_log: true
+
+- name: Check whether the pipeline job already exists
+  ansible.builtin.uri:
+    url: http://localhost:8080/job/Campus-DevOps-Pipeline/api/json
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 404]
+  register: job_check
+  no_log: true
+
+- name: Create the pipeline job from SCM (Jenkinsfile in the DevOps repo)
+  ansible.builtin.uri:
+    url: http://localhost:8080/createItem?name=Campus-DevOps-Pipeline
+    method: POST
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    headers:
+      Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+      Content-Type: application/xml
+    body: "{{ lookup('template', 'job-config.xml.j2') }}"
+    status_code: [200, 201]
+  when: job_check.status == 404
+  no_log: true
+
+- name: Update the pipeline job if it already exists (keeps SCM/branch in sync)
+  ansible.builtin.uri:
+    url: http://localhost:8080/job/Campus-DevOps-Pipeline/config.xml
+    method: POST
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    headers:
+      Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+      Content-Type: application/xml
+    body: "{{ lookup('template', 'job-config.xml.j2') }}"
+    status_code: [200]
+  when: job_check.status == 200
+  no_log: true

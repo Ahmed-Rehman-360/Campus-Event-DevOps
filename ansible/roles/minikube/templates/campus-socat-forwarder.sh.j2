@@ -1,0 +1,26 @@
+#!/bin/bash
+# Managed by Ansible (minikube role). Forwards host port 8082 to the
+# Minikube NodePort 30080. The Minikube IP is resolved at start time
+# (it can change if the cluster is recreated), and the script waits
+# until Minikube answers before starting socat. Runs as user ubuntu
+# under the socat-app.service unit. Port 8082 is above 1024, so no
+# root privileges are needed to bind it.
+set -euo pipefail
+export HOME=/home/ubuntu
+
+MINIKUBE_IP=""
+for i in $(seq 1 30); do
+  MINIKUBE_IP="$(minikube ip 2>/dev/null || true)"
+  if [ -n "$MINIKUBE_IP" ]; then
+    break
+  fi
+  sleep 10
+done
+
+if [ -z "$MINIKUBE_IP" ]; then
+  echo "campus-socat-forwarder: minikube ip returned nothing after 5 minutes" >&2
+  exit 1
+fi
+
+echo "campus-socat-forwarder: forwarding 8082 -> ${MINIKUBE_IP}:30080"
+exec socat TCP-LISTEN:8082,fork,reuseaddr "TCP:${MINIKUBE_IP}:30080"

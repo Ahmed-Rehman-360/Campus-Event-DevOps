@@ -1,0 +1,44 @@
+---
+# EXAMPLE group variables — copy this file to all.yml and set real values:
+#   cp group_vars/all.yml.example group_vars/all.yml
+# all.yml is gitignored and must NEVER be committed. It holds the only
+# passwords in this project. Passwords must not contain a single quote
+# (') — it breaks the Jenkins Groovy init script and the Grafana CLI
+# command that set them. The database credentials are NOT here:
+# they live in the Kubernetes Secret (k8s/db-secret.yaml, lab values
+# root / root_password from the project brief).
+
+# Jenkins admin account, created by the jenkins role. Use a strong
+# password; Jenkins has no password recovery without SSH access.
+jenkins_admin_user: "admin"
+jenkins_admin_full_name: "Campus Admin"
+jenkins_admin_email: "admin@campus.local"
+jenkins_admin_password: "REPLACE_ME_JENKINS_ADMIN_PASSWORD"
+
+# Grafana admin account, set on first start from grafana.ini.
+grafana_admin_user: "admin"
+grafana_admin_password: "REPLACE_ME_GRAFANA_ADMIN_PASSWORD"
+
+# SonarQube default admin account. SonarQube ships with admin/admin.
+# The sonarqube role uses these values to create the Jenkins token.
+# Change the password in the SonarQube UI after the first login and
+# update all.yml to match before re-running the playbook.
+sonar_admin_user: "admin"
+sonar_admin_password: "admin"
+
+# Minikube sizing. The target is m7i-flex.large (2 vCPU, 8 GiB RAM).
+# Minikube takes 4096 MiB so about 4 GiB stays for Jenkins, Grafana,
+# Prometheus, and SonarQube on the host.
+minikube_cpus: 2
+minikube_memory_mb: 4096
+minikube_disk_size: "20g"
+
+# Jenkins JVM options: limited heap (host has only 8 GiB total) and
+# the setup wizard disabled, because the admin user is created by a
+# Groovy init script instead of the browser wizard.
+jenkins_java_opts: "-Xms512m -Xmx1024m -Djava.awt.headless=true -Djenkins.install.runSetupWizard=false"
+
+# GitHub repository for the pipeline job (public repo, read-only
+# checkout needs no credentials).
+github_repo_url: "https://github.com/Ahmed-Rehman-360/Campus-Event-DevOps.git"
+github_repo_branch: "main"

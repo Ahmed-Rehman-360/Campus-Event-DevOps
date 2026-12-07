@@ -1,0 +1,59 @@
+---
+# selenium: Google Chrome (headless browser for the Selenium tests in
+# Phase 5) and the Python Selenium library, installed system-wide so
+# the jenkins user can import it without a virtualenv. No separate
+# ChromeDriver install is needed: Selenium 4.6+ includes Selenium
+# Manager, which downloads the driver matching the installed Chrome
+# version on first use (it needs internet access at test time).
+- name: Download the Google Chrome GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://dl.google.com/linux/linux_signing_key.pub
+    dest: /tmp/google-chrome.key
+    mode: "0644"
+
+- name: Convert the Google Chrome GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg /tmp/google-chrome.key
+  args:
+    creates: /usr/share/keyrings/google-chrome.gpg
+
+- name: Add the Google Chrome apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main"
+    filename: google-chrome
+    state: present
+
+- name: Install Google Chrome and pip (pip is also installed by common; this keeps the role self-contained)
+  ansible.builtin.apt:
+    name:
+      - google-chrome-stable
+      - python3-pip
+    state: present
+    update_cache: true
+
+- name: Check whether the Selenium Python library is already importable
+  ansible.builtin.command: python3 -c "import selenium"
+  register: selenium_import
+  changed_when: false
+  failed_when: false
+
+- name: Install Selenium with --break-system-packages (system-wide, readable by jenkins)
+  ansible.builtin.shell: pip3 install --break-system-packages selenium
+  when: selenium_import.rc != 0
+
+- name: Check the installed Chrome version
+  ansible.builtin.command: google-chrome --version
+  register: chrome_version
+  changed_when: false
+
+- name: Show the installed Chrome version
+  ansible.builtin.debug:
+    var: chrome_version.stdout
+
+- name: Verify the jenkins user can import Selenium and read Chrome
+  ansible.builtin.shell: sudo -H -u jenkins python3 -c "import selenium; print(selenium.__version__)"
+  register: selenium_as_jenkins
+  changed_when: false
+
+- name: Show the Selenium version visible to the jenkins user
+  ansible.builtin.debug:
+    var: selenium_as_jenkins.stdout

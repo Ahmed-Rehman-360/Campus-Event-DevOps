@@ -1,0 +1,75 @@
+---
+# common: package index, 4 GiB swap file, kernel settings.
+# No full dist-upgrade is run here: a kernel upgrade mid-playbook could
+# force a reboot and break the remaining roles. Security updates arrive
+# with the normal apt update on later runs.
+- name: Update the apt package index
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - curl
+      - wget
+      - git
+      - unzip
+      - apt-transport-https
+      - ca-certificates
+      - gnupg
+      - lsb-release
+      - software-properties-common
+      - python3
+      - python3-pip
+    state: present
+
+- name: Check whether a swap file is already active
+  ansible.builtin.shell: swapon --show | grep -q '^/swapfile'
+  register: swap_active
+  changed_when: false
+  failed_when: false
+
+- name: Create a 4 GiB swap file (only if none exists yet)
+  ansible.builtin.command: dd if=/dev/zero of=/swapfile bs=1M count=4096
+  args:
+    creates: /swapfile
+  when: swap_active.rc != 0
+
+- name: Restrict swap file permissions to root only
+  ansible.builtin.file:
+    path: /swapfile
+    mode: "0600"
+  when: swap_active.rc != 0
+
+- name: Format the swap file (only if it is not active yet)
+  ansible.builtin.command: mkswap /swapfile
+  when: swap_active.rc != 0
+
+- name: Activate swap
+  ansible.builtin.command: swapon /swapfile
+  when: swap_active.rc != 0
+
+- name: Persist the swap file in /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "/swapfile none swap sw 0 0"
+    state: present
+
+# The sysctl module lives in the ansible.posix collection, which is
+# not guaranteed on the control machine, so persistence + reload are
+# done with plain files and the sysctl command instead. Both settings
+# are written to one file and applied with sysctl -p.
+- name: Persist kernel settings for swap and SonarQube
+  ansible.builtin.lineinfile:
+    path: /etc/sysctl.d/99-campus.conf
+    line: "{{ item }}"
+    create: true
+    mode: "0644"
+  loop:
+    - "vm.swappiness = 10"
+    - "vm.max_map_count = 262144"
+
+- name: Apply the kernel settings now
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/99-campus.conf
+  changed_when: false

@@ -1,0 +1,235 @@
+---
+# monitoring: host Prometheus + node-exporter (Jenkins server stats),
+# Grafana with two provisioned Prometheus datasources and two
+# provisioned dashboards, and a second Prometheus inside Minikube via
+# Helm (pod stats, NodePort 30900, no persistence, no alertmanager,
+# no pushgateway). Grafana reaches the in-cluster Prometheus through
+# the Minikube IP resolved below, so the datasources file is written
+# after Minikube is running.
+- name: Install host Prometheus and node-exporter from Ubuntu packages
+  ansible.builtin.apt:
+    name:
+      - prometheus
+      - prometheus-node-exporter
+    state: present
+    update_cache: true
+
+- name: Configure host Prometheus to scrape itself and node-exporter
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: /etc/prometheus/prometheus.yml
+    owner: root
+    group: prometheus
+    mode: "0644"
+  notify: Restart prometheus
+
+- name: Enable and start host Prometheus and node-exporter (enabled on boot)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - prometheus
+    - prometheus-node-exporter
+
+- name: Download the Grafana GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://apt.grafana.com/gpg.key
+    dest: /tmp/grafana.key
+    mode: "0644"
+
+- name: Convert the Grafana GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/grafana.gpg /tmp/grafana.key
+  args:
+    creates: /etc/apt/keyrings/grafana.gpg
+
+- name: Add the Grafana apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main"
+    filename: grafana
+    state: present
+
+- name: Install Grafana
+  ansible.builtin.apt:
+    name: grafana
+    state: present
+    update_cache: true
+
+- name: Read the Minikube IP as ubuntu (for the Prometheus-Pods datasource)
+  ansible.builtin.shell: minikube ip
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  register: minikube_ip_result
+  changed_when: false
+
+- name: Remember the Minikube IP for the datasource and the final URLs
+  ansible.builtin.set_fact:
+    minikube_ip: "{{ minikube_ip_result.stdout | trim }}"
+
+- name: Configure Grafana (port 3000, admin account from group_vars)
+  ansible.builtin.template:
+    src: grafana.ini.j2
+    dest: /etc/grafana/grafana.ini
+    owner: root
+    group: grafana
+    mode: "0640"
+  notify: Restart grafana
+
+- name: Create the Grafana provisioning directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: grafana
+    mode: "0755"
+  loop:
+    - /etc/grafana/provisioning/datasources
+    - /etc/grafana/provisioning/dashboards
+    - /etc/grafana/provisioning/dashboards/json
+
+- name: Provision the two Prometheus datasources in Grafana
+  ansible.builtin.template:
+    src: datasources.yml.j2
+    dest: /etc/grafana/provisioning/datasources/prometheus.yml
+    owner: root
+    group: grafana
+    mode: "0644"
+  notify: Restart grafana
+
+- name: Provision the dashboard provider (file-based, Campus folder)
+  ansible.builtin.template:
+    src: dashboards.yml.j2
+    dest: /etc/grafana/provisioning/dashboards/dashboards.yml
+    owner: root
+    group: grafana
+    mode: "0644"
+  notify: Restart grafana
+
+- name: Provision the custom Campus Pods Stats dashboard JSON
+  ansible.builtin.template:
+    src: campus-pods-stats.json.j2
+    dest: /etc/grafana/provisioning/dashboards/json/campus-pods-stats.json
+    owner: root
+    group: grafana
+    mode: "0644"
+  notify: Restart grafana
+
+- name: List the revisions of Grafana.com dashboard 1860 (Node Exporter Full)
+  ansible.builtin.uri:
+    url: https://grafana.com/api/dashboards/1860/revisions
+    return_content: true
+  register: grafana_1860_revisions
+  retries: 3
+  delay: 10
+
+- name: Download the latest revision of dashboard 1860
+  ansible.builtin.get_url:
+    url: "https://grafana.com/api/dashboards/1860/revisions/{{ (grafana_1860_revisions.json | sort(attribute='revision') | last).revision }}/download"
+    dest: /tmp/node-exporter-1860.json
+    mode: "0644"
+
+- name: Extract the dashboard object from the Grafana.com wrapper file
+  ansible.builtin.shell: >-
+    python3 -c "import json; data=json.load(open('/tmp/node-exporter-1860.json')); json.dump(data['dashboard'], open('/etc/grafana/provisioning/dashboards/json/node-exporter-full.json', 'w'), indent=2)"
+  args:
+    creates: /etc/grafana/provisioning/dashboards/json/node-exporter-full.json
+  notify: Restart grafana
+
+- name: Fix ownership of the provisioned dashboard files
+  ansible.builtin.file:
+    path: /etc/grafana/provisioning/dashboards/json
+    owner: root
+    group: grafana
+    recurse: true
+    state: directory
+
+- name: Apply the Grafana configuration and start Grafana (enabled on boot)
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start Grafana
+  ansible.builtin.systemd:
+    name: grafana-server
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for Grafana to answer on port 3000
+  ansible.builtin.uri:
+    url: http://localhost:3000/api/health
+    status_code: [200]
+  register: grafana_health
+  until: grafana_health.status == 200
+  retries: 12
+  delay: 10
+
+- name: Set the Grafana admin password from group_vars (grafana.ini only applies on first start, so this makes re-runs correct too)
+  ansible.builtin.shell: /usr/sbin/grafana-cli admin reset-admin-password '{{ grafana_admin_password }}'
+  changed_when: false
+  no_log: true
+
+- name: Add the Prometheus Helm chart repository (as ubuntu)
+  ansible.builtin.shell: helm repo add prometheus-community https://prometheus-community.github.io/helm-charts 2>&1 || true
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  changed_when: false
+
+- name: Update Helm chart repositories (as ubuntu)
+  ansible.builtin.shell: helm repo update
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  changed_when: false
+
+- name: Install Prometheus in Minikube with Helm (no persistence, no alertmanager, no pushgateway, NodePort 30900)
+  ansible.builtin.shell: >-
+    helm upgrade --install campus-prometheus prometheus-community/prometheus
+    --namespace monitoring --create-namespace
+    --set alertmanager.enabled=false
+    --set pushgateway.enabled=false
+    --set server.persistentVolume.enabled=false
+    --set server.service.type=NodePort
+    --set server.service.nodePort=30900
+    --set server.resources.requests.memory=256Mi
+    --set server.resources.limits.memory=512Mi
+    --set kube-state-metrics.enabled=true
+    --wait --timeout 5m
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  register: helm_prometheus
+  changed_when: "'STATUS: deployed' in helm_prometheus.stdout or helm_prometheus.rc == 0"
+
+- name: Confirm the in-cluster Prometheus service uses NodePort 30900
+  ansible.builtin.shell: kubectl -n monitoring get svc campus-prometheus-server -o jsonpath='{.spec.ports[0].nodePort}'
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  register: prometheus_nodeport
+  changed_when: false
+
+- name: Fail clearly if the in-cluster Prometheus NodePort is not 30900
+  ansible.builtin.assert:
+    that:
+      - prometheus_nodeport.stdout | trim == "30900"
+    fail_msg: "campus-prometheus-server NodePort is {{ prometheus_nodeport.stdout }}, expected 30900. Check the Helm values in the monitoring role."
+
+- name: Wait for the in-cluster Prometheus to answer through the NodePort
+  ansible.builtin.uri:
+    url: "http://{{ minikube_ip }}:30900/-/healthy"
+    status_code: [200]
+  register: prometheus_pods_health
+  until: prometheus_pods_health.status == 200
+  retries: 12
+  delay: 10

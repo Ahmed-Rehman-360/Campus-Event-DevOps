@@ -1,0 +1,22 @@
+# Managed by Ansible (minikube role). Forwards host port 8082 to the
+# Minikube frontend NodePort 30080, giving the final app URLs
+# http://<IP>:8082/app1_admin_president/ and
+# http://<IP>:8082/app2_student_member/. Restart=always so a transient
+# failure (for example Minikube still starting) retries automatically.
+[Unit]
+Description=Socat forwarder: host 8082 to Minikube NodePort 30080
+After=minikube.service network-online.target
+Wants=minikube.service network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+Environment=HOME=/home/ubuntu
+ExecStart=/usr/local/bin/campus-socat-forwarder.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

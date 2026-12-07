@@ -1,0 +1,165 @@
+---
+# minikube: kubectl, minikube, Helm, socat, and a Minikube cluster
+# started as user ubuntu with the docker driver. Minikube is NEVER
+# started as root: the brief forbids it, and a root-owned
+# /home/ubuntu/.minikube would break every later run as ubuntu.
+# The systemd units below restart Minikube and the 8082 forwarder
+# after a stop/start of the instance, with no manual step.
+- name: Install socat (port forwarder for the app)
+  ansible.builtin.apt:
+    name: socat
+    state: present
+
+- name: Create the apt keyrings directory for Kubernetes
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download the Kubernetes apt key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key
+    dest: /tmp/kubernetes-release.key
+    mode: "0644"
+
+- name: Convert the Kubernetes apt key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-release.key
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Add the Kubernetes apt repository (kubectl 1.30)
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /"
+    filename: kubernetes
+    state: present
+
+- name: Install kubectl
+  ansible.builtin.apt:
+    name: kubectl
+    state: present
+    update_cache: true
+
+- name: Download the Minikube Debian package (latest stable)
+  ansible.builtin.get_url:
+    url: https://storage.googleapis.com/minikube/releases/latest/minikube_latest_amd64.deb
+    dest: /tmp/minikube_latest_amd64.deb
+    mode: "0644"
+
+- name: Install Minikube from the downloaded package
+  ansible.builtin.apt:
+    deb: /tmp/minikube_latest_amd64.deb
+    state: present
+
+- name: Download the Helm GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://packages.buildkite.com/helm-linux/apt/gpgkey
+    dest: /tmp/helm.asc
+    mode: "0644"
+
+- name: Convert the Helm GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/helm.gpg /tmp/helm.asc
+  args:
+    creates: /etc/apt/keyrings/helm.gpg
+
+- name: Add the Helm apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/apt any main"
+    filename: helm-stable-debian
+    state: present
+
+- name: Install Helm
+  ansible.builtin.apt:
+    name: helm
+    state: present
+    update_cache: true
+
+- name: Check Minikube status as ubuntu (does not fail if stopped)
+  ansible.builtin.shell: minikube status
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  register: minikube_status
+  changed_when: false
+  failed_when: false
+
+- name: Start Minikube as ubuntu with the docker driver (only if host is not Running)
+  ansible.builtin.shell: >-
+    minikube start --driver=docker
+    --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }}
+    --disk-size={{ minikube_disk_size }}
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  when: "'host: Running' not in minikube_status.stdout"
+  register: minikube_start
+  changed_when: minikube_start.rc == 0
+
+- name: Read the Minikube IP as ubuntu
+  ansible.builtin.shell: minikube ip
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  register: minikube_ip_result
+  changed_when: false
+
+- name: Remember the Minikube IP for later roles and the final URLs
+  ansible.builtin.set_fact:
+    minikube_ip: "{{ minikube_ip_result.stdout | trim }}"
+
+- name: Install the Minikube boot unit (starts Minikube as ubuntu on boot)
+  ansible.builtin.template:
+    src: minikube.service.j2
+    dest: /etc/systemd/system/minikube.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Install the socat forwarder script (resolves the Minikube IP at start)
+  ansible.builtin.template:
+    src: campus-socat-forwarder.sh.j2
+    dest: /usr/local/bin/campus-socat-forwarder.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the socat boot unit (forwards 8082 to Minikube NodePort 30080)
+  ansible.builtin.template:
+    src: socat-app.service.j2
+    dest: /etc/systemd/system/socat-app.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Apply the new systemd units now
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start Minikube on boot (no-op if already running)
+  ansible.builtin.systemd:
+    name: minikube
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Enable and start the 8082 forwarder on boot
+  ansible.builtin.systemd:
+    name: socat-app
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until the forwarder answers on port 8082 (Minikube not ready yet returns a connection error, which is fine here)
+  ansible.builtin.shell: ss -tlnp | grep -q ':8082'
+  register: socat_listening
+  until: socat_listening.rc == 0
+  retries: 6
+  delay: 5
+  changed_when: false
+  failed_when: false

@@ -1,0 +1,15 @@
+# Managed by Ansible (monitoring role). Host Prometheus on port 9090:
+# scrapes itself and the node-exporter on the same host (Jenkins
+# server stats). Pod metrics live in the separate in-cluster
+# Prometheus (Helm, NodePort 30900) and are not scraped here.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: node-exporter
+    static_configs:
+      - targets: ["localhost:9100"]

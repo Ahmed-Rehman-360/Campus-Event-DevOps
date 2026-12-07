@@ -1,0 +1,5 @@
+# Managed by Ansible (jenkins role). JVM options from group_vars:
+# limited heap plus the setup wizard disabled, because the admin user
+# is created by init.groovy.d/create-admin.groovy, not by the wizard.
+[Service]
+Environment="JAVA_OPTS={{ jenkins_java_opts }}"

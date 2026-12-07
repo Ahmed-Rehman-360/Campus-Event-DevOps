@@ -1,0 +1,32 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!-- Managed by Ansible (jenkins role). Pipeline job Campus-DevOps-Pipeline:
+     Pipeline script from SCM, lightweight checkout, Jenkinsfile at the
+     repository root, branch from group_vars. No credentials: the repo is
+     public and read-only for Jenkins. -->
+<flow-definition plugin="workflow-job">
+  <description>Campus Event DevOps CI/CD pipeline (Phase 3 job wiring; the Jenkinsfile lands in Phase 4).</description>
+  <keepDependencies>false</keepDependencies>
+  <properties/>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps">
+    <scm class="hudson.plugins.git.GitSCM" plugin="git">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>{{ github_repo_url }}</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/{{ github_repo_branch }}</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>Jenkinsfile</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>

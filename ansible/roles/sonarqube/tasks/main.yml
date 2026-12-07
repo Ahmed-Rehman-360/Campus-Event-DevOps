@@ -1,0 +1,134 @@
+---
+# sonarqube: SonarQube Community (LTS) as a Docker container with a
+# limited JVM heap and named volumes, then a user token created through
+# the SonarQube API and stored in Jenkins as the "sonar-token" secret
+# text credential. The container is managed with the Docker CLI (no
+# Galaxy collection is needed). If the token cannot be created through
+# the API (for example SonarQube is forcing an admin password change),
+# the task fails softly, the container still runs, and the exact
+# manual fallback is in the Phase 3 troubleshooting section.
+- name: Check whether the SonarQube container already exists
+  ansible.builtin.shell: docker container inspect sonarqube
+  register: sonar_container
+  changed_when: false
+  failed_when: false
+
+- name: Start SonarQube as a Docker container (only if it does not exist yet)
+  ansible.builtin.shell: >-
+    docker run -d --name sonarqube --restart unless-stopped
+    -p 9000:9000
+    -e SONAR_JVM_OPTS="-Xms512m -Xmx512m"
+    -v sonarqube_data:/opt/sonarqube/data
+    -v sonarqube_extensions:/opt/sonarqube/extensions
+    -v sonarqube_logs:/opt/sonarqube/logs
+    sonarqube:lts-community
+  when: sonar_container.rc != 0
+  register: sonar_run
+
+- name: Start the SonarQube container if it exists but is stopped
+  ansible.builtin.shell: docker start sonarqube
+  when: sonar_container.rc == 0
+  register: sonar_start
+  changed_when: sonar_start.rc == 0
+  failed_when: false
+
+- name: Wait for SonarQube to report UP (first start takes 60-120 seconds)
+  ansible.builtin.uri:
+    url: http://localhost:9000/api/system/status
+    return_content: true
+  register: sonar_status
+  until: sonar_status.json is defined and sonar_status.json.status == "UP"
+  retries: 18
+  delay: 10
+
+- name: Generate a SonarQube token for Jenkins (name is fixed, so re-runs reuse it)
+  ansible.builtin.uri:
+    url: "http://localhost:9000/api/user_tokens/generate?name=campus-jenkins-token"
+    method: POST
+    user: "{{ sonar_admin_user }}"
+    password: "{{ sonar_admin_password }}"
+    force_basic_auth: true
+    return_content: true
+    status_code: [200, 400]
+  register: sonar_token_result
+  no_log: true
+  failed_when: false
+
+- name: Revoke the existing token of the same name (only when generate said it already exists)
+  ansible.builtin.uri:
+    url: "http://localhost:9000/api/user_tokens/revoke?name=campus-jenkins-token"
+    method: POST
+    user: "{{ sonar_admin_user }}"
+    password: "{{ sonar_admin_password }}"
+    force_basic_auth: true
+    status_code: [204, 400, 404]
+  when: sonar_token_result.status is defined and sonar_token_result.status == 400
+  no_log: true
+  failed_when: false
+
+- name: Generate the SonarQube token again after revoking the old one
+  ansible.builtin.uri:
+    url: "http://localhost:9000/api/user_tokens/generate?name=campus-jenkins-token"
+    method: POST
+    user: "{{ sonar_admin_user }}"
+    password: "{{ sonar_admin_password }}"
+    force_basic_auth: true
+    return_content: true
+    status_code: [200]
+  register: sonar_token_retry
+  when: sonar_token_result.status is defined and sonar_token_result.status == 400
+  no_log: true
+  failed_when: false
+
+- name: Remember the SonarQube token (in memory only, never written to disk by this role)
+  ansible.builtin.set_fact:
+    sonar_token: "{{ (sonar_token_retry.json.token if (sonar_token_retry.json is defined and sonar_token_retry.json.token is defined) else sonar_token_result.json.token) | default('', true) }}"
+  no_log: true
+  when: sonar_token_result.json is defined or sonar_token_retry.json is defined
+
+- name: Warn when no token could be created through the API (manual fallback applies)
+  ansible.builtin.debug:
+    msg: "SonarQube token could not be created through the API. SonarQube itself is running; create the token in the SonarQube UI (My Account > Security) and add it in Jenkins as a Secret Text credential with ID sonar-token. See Phase 3 troubleshooting."
+  when: sonar_token is not defined or sonar_token | length == 0
+
+- name: Get Jenkins CSRF crumb for credential creation
+  ansible.builtin.uri:
+    url: http://localhost:8080/crumbIssuer/api/json
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    return_content: true
+  register: jenkins_crumb_sonar
+  no_log: true
+  when: sonar_token is defined and sonar_token | length > 0
+
+- name: Store the SonarQube token in Jenkins as credential sonar-token
+  ansible.builtin.uri:
+    url: http://localhost:8080/scriptText
+    method: POST
+    user: "{{ jenkins_admin_user }}"
+    password: "{{ jenkins_admin_password }}"
+    force_basic_auth: true
+    headers:
+      Jenkins-Crumb: "{{ jenkins_crumb_sonar.json.crumb }}"
+    body_format: form-urlencoded
+    body:
+      script: >-
+        import com.cloudbees.plugins.credentials.CredentialsScope;
+        import com.cloudbees.plugins.credentials.domains.Domain;
+        import org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl;
+        def store = Jenkins.instance.getExtensionList('com.cloudbees.plugins.credentials.SystemCredentialsProvider')[0].getStore();
+        def existing = store.getCredentials(Domain.global()).find { it.id == 'sonar-token' };
+        def cred = new StringCredentialsImpl(CredentialsScope.GLOBAL, 'sonar-token', 'SonarQube token for Jenkins pipelines', hudson.util.Secret.fromString('{{ sonar_token }}'));
+        if (existing != null) { store.updateCredentials(Domain.global(), existing, cred); } else { store.addCredentials(Domain.global(), cred); }
+        println('sonar-token credential saved');
+    status_code: [200]
+  no_log: true
+  when: sonar_token is defined and sonar_token | length > 0
+  failed_when: false
+  register: sonar_credential_result
+
+- name: Warn when the Jenkins credential could not be saved through the API
+  ansible.builtin.debug:
+    msg: "The sonar-token credential could not be saved through the Jenkins API (status {{ sonar_credential_result.status | default('unknown') }}). Create it by hand in Jenkins: Manage Jenkins > Credentials > System > Global credentials > Add Credentials, kind Secret text, ID sonar-token, secret = the token from SonarQube My Account > Security."
+  when: sonar_credential_result is defined and sonar_credential_result.status is defined and sonar_credential_result.status != 200

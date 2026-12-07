@@ -1,0 +1,21 @@
+# Managed by Ansible (minikube role). Starts Minikube on boot as user
+# ubuntu, never as root. Type=oneshot + RemainAfterExit=yes because
+# `minikube start` exits once the cluster is up; the cluster itself
+# keeps running as Docker containers owned by ubuntu.
+[Unit]
+Description=Minikube cluster (docker driver, user ubuntu)
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+Environment=HOME=/home/ubuntu
+ExecStart=/usr/local/bin/minikube start --driver=docker --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }} --disk-size={{ minikube_disk_size }}
+ExecStop=/usr/local/bin/minikube stop
+
+[Install]
+WantedBy=multi-user.target

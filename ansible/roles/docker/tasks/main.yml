@@ -1,0 +1,83 @@
+---
+# docker: Docker Engine from Docker's own apt repository (the Ubuntu
+# universe package is older and is not used). The ubuntu user is added
+# to the docker group so Minikube (run as ubuntu) can use Docker
+# without sudo. The jenkins user is added to the group by the jenkins
+# role, after that user exists.
+- name: Install Docker prerequisite packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+    state: present
+
+- name: Create the apt keyrings directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download the Docker GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /tmp/docker.asc
+    mode: "0644"
+
+- name: Convert the Docker GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc
+  args:
+    creates: /etc/apt/keyrings/docker.gpg
+
+- name: Add the Docker apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable"
+    filename: docker
+    state: present
+
+- name: Install Docker Engine
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+    state: present
+    update_cache: true
+
+- name: Limit Docker log file growth (30 GiB root disk)
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      }
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart docker
+
+- name: Enable and start Docker (enabled on boot)
+  ansible.builtin.systemd:
+    name: docker
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Add ubuntu to the docker group
+  ansible.builtin.user:
+    name: ubuntu
+    groups: docker
+    append: true
+
+- name: Wait until Docker answers
+  ansible.builtin.shell: docker info
+  register: docker_info
+  until: docker_info.rc == 0
+  retries: 5
+  delay: 5
+  changed_when: false
