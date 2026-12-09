@@ -2,9 +2,12 @@
 *.pem
 *.tfstate
 *.tfstate.*
+*.tfplan
+tfplan
 .terraform/
 terraform/*.pem
 terraform/terraform.tfstate*
+terraform/*.tfplan
 terraform/.terraform/
 
 # Ansible secrets: only all.yml.example is committed.
@@ -18,6 +21,19 @@ ansible/*.retry
 # Local staging copies (source clone + patched build context).
 source/
 staging/
+# Pipeline runtime artefacts (created by Jenkins on the target; never commit).
+app-src/
+k8s-rendered/
+reports/
+
+# Python / test caches.
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs and local environment files.
+*.log
+.env
 
 # OS / editor noise.
 .DS_Store
