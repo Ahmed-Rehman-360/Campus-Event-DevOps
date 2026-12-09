@@ -162,11 +162,16 @@ pipeline {
         stage('10 - Selenium Tests') {
             steps {
                 script {
-                    if (fileExists('tests/selenium/test_smoke.py')) {
+                    // Phase 5: test_campus.py is the full suite (banner T1/T2,
+                    // logins T3/T4, events T5). test_smoke.py is kept only as
+                    // a fallback for checkouts that predate Phase 5.
+                    if (fileExists('tests/selenium/test_campus.py')) {
+                        sh 'BASE_URL=http://localhost:8082 python3 tests/selenium/test_campus.py'
+                    } else if (fileExists('tests/selenium/test_smoke.py')) {
                         sh 'BASE_URL=http://localhost:8082 python3 tests/selenium/test_smoke.py'
                     } else {
                         currentBuild.result = 'UNSTABLE'
-                        echo 'No Selenium test found at tests/selenium/test_smoke.py yet (Phase 5). Stage skipped; build stays green.'
+                        echo 'No Selenium test found in tests/selenium yet. Stage skipped; build stays green.'
                     }
                 }
             }

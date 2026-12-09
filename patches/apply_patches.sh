@@ -126,7 +126,63 @@ for f in app1_admin_president/assets/js/main.js app2_student_member/assets/js/ma
         "$SRC_DIR/$f"
 done
 
-# 7. Verification: fail loudly instead of building a broken image.
+# 7. Release banner (Phase 5 demo). patches/banner.txt holds one line
+#    of release text. It is injected as a visible element with
+#    id="release-banner" right after the opening <body> tag of BOTH
+#    login pages in the staging tree (the login pages carry their own
+#    <body> tag; the header <body> used by inner pages is untouched).
+#    Idempotent AND updatable: if the element already exists, its text
+#    is replaced with the current banner.txt text, so editing
+#    banner.txt and re-running the pipeline shows the new text, and
+#    running the script twice never duplicates the element. The text
+#    is HTML-escaped, so &, <, > and quotes in banner.txt are safe.
+#    If banner.txt is missing, the banner is skipped with a warning and
+#    the build continues; if a login page has no <body> tag, the script
+#    fails loudly instead of building a banner-less image.
+BANNER_FILE="$(dirname "$0")/banner.txt"
+if [ ! -f "$BANNER_FILE" ]; then
+    BANNER_FILE="patches/banner.txt"
+fi
+if [ -f "$BANNER_FILE" ]; then
+    echo "Injecting release banner from $BANNER_FILE ..."
+    python3 - "$SRC_DIR" "$BANNER_FILE" <<'PYEOF'
+import html
+import re
+import sys
+
+src, banner_file = sys.argv[1], sys.argv[2]
+with open(banner_file, encoding="utf-8") as f:
+    text = f.read().strip()
+if not text:
+    print("Banner file is empty; skipping banner injection.")
+    sys.exit(0)
+banner = '<div id="release-banner">' + html.escape(text) + "</div>"
+body_re = re.compile(r"<body[^>]*>", re.IGNORECASE)
+banner_re = re.compile(r'<div id="release-banner">.*?</div>', re.DOTALL)
+for rel in ("app1_admin_president/login.php", "app2_student_member/login.php"):
+    path = src + "/" + rel
+    with open(path, encoding="utf-8") as f:
+        content = f.read()
+    if 'id="release-banner"' in content:
+        new, n = banner_re.subn(banner, content, count=1)
+        action = "updated"
+    else:
+        m = body_re.search(content)
+        if not m:
+            sys.exit("ERROR: no <body> tag in " + path + "; cannot inject release banner.")
+        new = content[:m.end()] + "\n    " + banner + content[m.end():]
+        n, action = 1, "inserted"
+    if n != 1:
+        sys.exit("ERROR: expected exactly 1 banner element in " + path + ", found " + str(n) + ".")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new)
+    print("Release banner " + action + " in " + rel + ": " + text)
+PYEOF
+else
+    echo "WARNING: banner.txt not found; skipping release banner injection."
+fi
+
+# 8. Verification: fail loudly instead of building a broken image.
 echo "Verifying patched tree in $SRC_DIR ..."
 # backend/config.php (DB_NAME fallback) and both config_app.php files
 # (preg_replace patterns that strip the prefix at runtime) legitimately
@@ -145,6 +201,14 @@ fi
 if grep -rn "fetch('ajax/" "$SRC_DIR" --include="*.js" >/dev/null; then
     echo "ERROR: relative ajax fetch remains in main.js" >&2
     exit 1
+fi
+if [ -f "$BANNER_FILE" ] && [ -s "$BANNER_FILE" ]; then
+    for f in app1_admin_president/login.php app2_student_member/login.php; do
+        if ! grep -q 'id="release-banner"' "$SRC_DIR/$f"; then
+            echo "ERROR: release banner missing in $f" >&2
+            exit 1
+        fi
+    done
 fi
 if grep -rn "getenv('DB_HOST')" "$SRC_DIR/backend/config.php" >/dev/null \
     && grep -rn "APP_BASE" "$SRC_DIR/app1_admin_president/config_app.php" >/dev/null; then
