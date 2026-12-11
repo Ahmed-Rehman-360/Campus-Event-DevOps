@@ -11,6 +11,10 @@ FROM php:8.1-fpm
 # The code uses only mysqli + core extensions (password_hash, json,
 # session, filter, date). No GD/curl/mbstring calls exist in the repo.
 # docker-php-ext-install also enables the extensions it builds.
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN docker-php-ext-install -j"$(nproc)" mysqli pdo pdo_mysql \
     && docker-php-ext-enable mysqli pdo_mysql
 
