@@ -19,6 +19,13 @@ spec:
       labels:
         app: db
     spec:
+      # Phase 8B: pinned to the worker labelled campus-stateful=true
+      # (by Ansible in site-cluster-8b.yml). hostPath volumes are
+      # node-local: if this Pod moved to the other worker it would
+      # find an empty data directory and re-initialise the database.
+      # Removing this pin needs shared storage (NFS/CSI) first.
+      nodeSelector:
+        campus-stateful: "true"
       containers:
         - name: db
           image: mysql:5.7

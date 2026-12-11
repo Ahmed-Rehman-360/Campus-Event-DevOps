@@ -290,3 +290,28 @@ Ansible run takes 25-45 minutes and the first build another
   here. If a step ever asks for payment (for example, a SonarQube
   edition upgrade prompt), stop and check before proceeding —
   that is not part of this project.
+
+## 6. Phase 8: cluster and monitoring hosts
+
+Phase 8 adds four instances alongside the original target server:
+`campus-k8s-master`, `campus-k8s-worker-1`, `campus-k8s-worker-2`
+(`worker_count` variable, default 2) and `campus-monitoring-server`.
+Start and stop them the same way as Section 1 (AWS console or AWS
+CLI, by Name tag), in any order, and always take the current public
+IPs from `terraform output` afterwards.
+
+Restart behaviour differs from the original single host in one
+important way: the cluster and monitoring configuration uses
+**private** VPC addresses for internal traffic (Kubernetes API,
+registry, Prometheus scraping), and private addresses survive a
+stop/start. Only the public addresses change, so after any restart
+re-run `terraform apply` on the control machine to regenerate
+`ansible/inventory.ini`, then re-run `site-cluster-8b.yml` if the
+monitoring instance was rebuilt (it restores the cAdvisor token
+file Prometheus needs). The kubelet, containerd, registry,
+Prometheus, Grafana, SonarQube and Trivy server are all enabled on
+boot by their systemd units or Docker restart policies; no manual
+start is needed. Do not stop the original Minikube host until the
+first green Phase 8B build, and stop the cluster and monitoring
+instances when work is finished to conserve the $200 credits —
+their EBS volumes still bill while stopped, as in Section 5.

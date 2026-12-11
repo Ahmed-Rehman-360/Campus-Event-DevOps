@@ -1,11 +1,17 @@
 # Managed by Ansible (monitoring_remote role). Prometheus on the
 # SEPARATE monitoring instance: scrapes itself, the node-exporter on
 # this host, the Jenkins host node-exporter, every Kubernetes node's
-# node-exporter, and kube-state-metrics on the control plane — all
-# over private VPC addresses. There is no second, in-cluster
-# Prometheus any more. The kube-state-metrics NodePort is recorded
-# by the kubernetes role; if it is missing, this template fails
-# loudly instead of writing a broken scrape target.
+# node-exporter, kube-state-metrics on the control plane, and the
+# kubelet cAdvisor endpoint on every cluster node — all over
+# private VPC addresses. There is no second, in-cluster Prometheus
+# any more. The kube-state-metrics NodePort is recorded by the
+# kubernetes role; if it is missing, this template fails loudly
+# instead of writing a broken scrape target. The cAdvisor job
+# (Phase 8B) authenticates with a ServiceAccount token written to
+# /etc/prometheus/cadvisor-token by site-cluster-8b.yml; if that
+# file is missing, Prometheus refuses this config, so a rebuilt
+# monitoring instance must be provisioned with site-cluster-8b.yml,
+# not site-cluster.yml alone.
 global:
   scrape_interval: 15s
 
@@ -33,3 +39,16 @@ scrape_configs:
   - job_name: kube-state-metrics
     static_configs:
       - targets: ["{{ hostvars[groups['k8s_master'][0]].private_ip }}:{{ hostvars[groups['k8s_master'][0]].ksm_nodeport }}"]
+
+  - job_name: cadvisor
+    scheme: https
+    tls_config:
+      insecure_skip_verify: true
+    bearer_token_file: /etc/prometheus/cadvisor-token
+    metrics_path: /metrics/cadvisor
+    static_configs:
+{% for host in groups['k8s_cluster'] %}
+      - targets: ["{{ hostvars[host].private_ip }}:10250"]
+        labels:
+          node: "{{ host }}"
+{% endfor %}

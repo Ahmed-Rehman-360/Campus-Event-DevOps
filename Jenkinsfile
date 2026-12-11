@@ -1,22 +1,27 @@
-// Phase 4: Campus Event DevOps CI/CD pipeline (declarative).
-// Runs on the Jenkins built-in node on the target server
-// (campus-devops-server). Every docker / kubectl / minikube command
-// below therefore runs ON THE TARGET, as the jenkins user, against the
-// target's Docker daemon and the Minikube cluster owned by ubuntu.
-// Plain docker commands only: no Compose file is used anywhere.
-// Image tags are v<BUILD_NUMBER>, e.g. campus-backend:v12. Images are
-// loaded into Minikube with `minikube image load`; no registry is used.
-// The portfolio repo (Campus-Event-Management) is cloned read-only and
-// is NEVER pushed to: there is no `git push` in this file, on purpose.
-// kubectl and minikube always run as ubuntu via
-// `sudo -H -u ubuntu ...` (Phase 3 sudoers rule), because the kubeconfig
-// and Minikube state live in /home/ubuntu. Docker runs directly as
-// jenkins (docker group, Phase 3).
-// SonarQube and Trivy are report-only: they never fail the build.
-// The webhook is optional; without it, run the job with Build Now
-// (see the Phase 4 delivery notes). First successful build needs the
-// Jenkinsfile in the DevOps repo (this file) — Phase 3 Build #1
-// correctly failed with "Jenkinsfile not found" before it existed.
+// Phase 8B: Campus Event DevOps CI/CD pipeline (declarative).
+// Runs on the Jenkins built-in node on campus-devops-server. Every
+// docker / kubectl command below therefore runs ON THE JENKINS HOST,
+// as the jenkins user, against that host's Docker daemon and the
+// kubeadm cluster built in Phase 8A. Plain docker commands only: no
+// Compose file is used anywhere. Image tags are v<BUILD_NUMBER>,
+// e.g. campus-backend:v12, prefixed with the private registry
+// address from /var/lib/jenkins/cluster.env (written by Ansible in
+// site-cluster-8b.yml; no address is hardcoded in this file).
+// The portfolio repo (Campus-Event-Management) is cloned read-only
+// and is NEVER pushed to: there is no `git push` in this file, on
+// purpose. kubectl runs as jenkins with the kubeconfig Ansible
+// copied to /var/lib/jenkins/.kube/config (no sudo, no Minikube).
+// Images are PUSHED to the private registry on the control-plane
+// node; workers pull them over the private VPC address.
+// SonarQube and Trivy are ENFORCED in this version: the scanner
+// waits for the quality gate, Stage 5 re-checks the gate through
+// the SonarQube API, and Trivy exits 1 on any HIGH or CRITICAL
+// finding. A failing gate or scan stops the build BEFORE any
+// deploy stage runs, so a bad change can never reach the app.
+// SonarQube and Trivy run on the separate monitoring instance
+// (Phase 8A); Jenkins reaches them over private VPC addresses from
+// cluster.env. The webhook is optional; without it, run the job
+// with Build Now (see the Phase 4 delivery notes).
 pipeline {
     agent any
 
@@ -58,84 +63,136 @@ pipeline {
 
         stage('4 - SonarQube Scan') {
             steps {
-                script {
-                    try {
-                        withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
-                            sh '''
-                                docker run --rm --network host -e SONAR_TOKEN="$SONAR_TOKEN" -v "$PWD/app-src:/usr/src" sonarsource/sonar-scanner-cli:latest -Dsonar.projectKey=campus-event-management -Dsonar.projectName="Campus Event Management" -Dsonar.sources=. -Dsonar.host.url=http://localhost:9000 -Dsonar.token="$SONAR_TOKEN" -Dsonar.sourceEncoding=UTF-8
-                            '''
-                        }
-                    } catch (err) {
-                        currentBuild.result = 'UNSTABLE'
-                        echo "SonarQube scan did not complete (report only, build continues): ${err.getMessage()}"
-                        echo 'Check SonarQube at http://localhost:9000 and the sonar-token credential in Jenkins (Manage Jenkins > Credentials).'
-                    }
+                withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
+                    sh '''
+                        set -e
+                        [ -f /var/lib/jenkins/cluster.env ] || { echo "ERROR: /var/lib/jenkins/cluster.env is missing. Run site-cluster-8b.yml on the control machine first." >&2; exit 1; }
+                        . /var/lib/jenkins/cluster.env
+                        docker run --rm --network host -e SONAR_TOKEN="$SONAR_TOKEN" -v "$PWD/app-src:/usr/src" sonarsource/sonar-scanner-cli:latest -Dsonar.projectKey=campus-event-management -Dsonar.projectName="Campus Event Management" -Dsonar.sources=. -Dsonar.host.url="$SONAR_HOST_URL" -Dsonar.token="$SONAR_TOKEN" -Dsonar.sourceEncoding=UTF-8 -Dsonar.projectVersion="v$BUILD_NUMBER" -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300
+                    '''
                 }
             }
         }
 
-        stage('5 - Build Images') {
+        stage('5 - Quality Gate (Enforced)') {
+            steps {
+                withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
+                    sh '''
+                        set -e
+                        . /var/lib/jenkins/cluster.env
+                        STATUS=$(curl -s -u "$SONAR_TOKEN:" "$SONAR_HOST_URL/api/qualitygates/project_status?projectKey=campus-event-management" | python3 -c "import json,sys; print(json.load(sys.stdin)['projectStatus']['status'])")
+                        echo "SonarQube quality gate status: $STATUS"
+                        if [ "$STATUS" != "OK" ]; then echo "ERROR: quality gate is $STATUS. Deployment is blocked; fix the new-code findings and rebuild." >&2; exit 1; fi
+                    '''
+                }
+            }
+        }
+
+        stage('6 - Build Images') {
             steps {
                 sh '''
-                    docker build -f docker/backend.Dockerfile -t campus-backend:v$BUILD_NUMBER app-src
+                    set -e
+                    [ -f /var/lib/jenkins/cluster.env ] || { echo "ERROR: /var/lib/jenkins/cluster.env is missing. Run site-cluster-8b.yml on the control machine first." >&2; exit 1; }
+                    . /var/lib/jenkins/cluster.env
+                    docker build -f docker/backend.Dockerfile -t "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER" app-src
                     cp docker/nginx.conf app-src/nginx.conf
-                    docker build -f docker/frontend.Dockerfile -t campus-frontend:v$BUILD_NUMBER app-src
+                    docker build -f docker/frontend.Dockerfile -t "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER" app-src
                     docker images | grep campus-
                 '''
             }
         }
 
-        stage('6 - Trivy Scan') {
+        stage('7 - Trivy Scan (Enforced)') {
             steps {
                 sh '''
+                    set -e
+                    [ -f /var/lib/jenkins/cluster.env ] || { echo "ERROR: /var/lib/jenkins/cluster.env is missing. Run site-cluster-8b.yml on the control machine first." >&2; exit 1; }
+                    . /var/lib/jenkins/cluster.env
                     mkdir -p reports
-                    trivy image --no-progress --severity HIGH,CRITICAL --exit-code 0 --format table -o reports/trivy-backend-image.txt campus-backend:v$BUILD_NUMBER
-                    trivy image --no-progress --severity HIGH,CRITICAL --exit-code 0 --format table -o reports/trivy-frontend-image.txt campus-frontend:v$BUILD_NUMBER
-                    trivy fs --no-progress --severity HIGH,CRITICAL --exit-code 0 --format table -o reports/trivy-app-src-fs.txt app-src
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-backend-image.txt "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-backend-image.json "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-frontend-image.txt "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-frontend-image.json "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
+                    trivy fs --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src
+                    trivy fs --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src
+                    python3 - <<'PY'
+                    import json
+                    rows = []
+                    for name, path in [("Backend image", "reports/trivy-backend-image.json"), ("Frontend image", "reports/trivy-frontend-image.json"), ("Source tree", "reports/trivy-app-src-fs.json")]:
+                        counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+                        total = 0
+                        try:
+                            data = json.load(open(path))
+                            for result in data.get("Results", []):
+                                for vuln in result.get("Vulnerabilities") or []:
+                                    sev = vuln.get("Severity", "UNKNOWN")
+                                    counts[sev] = counts.get(sev, 0) + 1
+                                    total += 1
+                        except FileNotFoundError:
+                            pass
+                        rows.append((name, total, counts))
+                    with open("reports/trivy-summary.md", "w") as f:
+                        f.write("# Trivy summary - all severities counted; the gate fails on HIGH or CRITICAL\n\n")
+                        f.write("| Target | Total | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN |\n|---|---|---|---|---|---|---|\n")
+                        for name, total, counts in rows:
+                            f.write(f"| {name} | {total} | {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['UNKNOWN']} |\n")
+                        f.write("\nGate: the build fails if any HIGH or CRITICAL finding is present in an image scan or the filesystem scan. Totals count every severity.\n")
+                    print(open("reports/trivy-summary.md").read())
+                    PY
                     ls -l reports/
                 '''
             }
         }
 
-        stage('7 - Load Images into Minikube') {
+        stage('8 - Push Images to Registry') {
             steps {
                 sh '''
-                    sudo -H -u ubuntu minikube image load campus-backend:v$BUILD_NUMBER
-                    sudo -H -u ubuntu minikube image load campus-frontend:v$BUILD_NUMBER
-                    sudo -H -u ubuntu minikube image ls | grep campus-
+                    set -e
+                    . /var/lib/jenkins/cluster.env
+                    docker push "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
+                    docker push "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
+                    echo "Registry catalog:"
+                    curl -s "http://$REGISTRY_HOST/v2/_catalog"
+                    echo
                 '''
             }
         }
 
-        stage('8 - Deploy to Kubernetes') {
+        stage('9 - Deploy to Kubernetes') {
             steps {
                 sh '''
+                    set -e
+                    . /var/lib/jenkins/cluster.env
+                    export KUBECONFIG=/var/lib/jenkins/.kube/config
                     rm -rf k8s-rendered
                     mkdir -p k8s-rendered
                     cp k8s/*.yaml k8s-rendered/
-                    sed -i "s|BACKEND_IMAGE_PLACEHOLDER|campus-backend:v$BUILD_NUMBER|g" k8s-rendered/backend-deployment.yaml
-                    sed -i "s|FRONTEND_IMAGE_PLACEHOLDER|campus-frontend:v$BUILD_NUMBER|g" k8s-rendered/frontend-deployment.yaml
+                    sed -i "s|BACKEND_IMAGE_PLACEHOLDER|$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER|g" k8s-rendered/backend-deployment.yaml
+                    sed -i "s|FRONTEND_IMAGE_PLACEHOLDER|$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER|g" k8s-rendered/frontend-deployment.yaml
                     grep -n "campus-backend" k8s-rendered/backend-deployment.yaml
                     grep -n "campus-frontend" k8s-rendered/frontend-deployment.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/namespace.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/db-configmap.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/db-secret.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/db-deployment.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/db-service.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/backend-deployment.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/backend-service.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/frontend-deployment.yaml
-                    sudo -H -u ubuntu kubectl apply -f k8s-rendered/frontend-service.yaml
-                    sudo -H -u ubuntu kubectl rollout status deployment/db -n campus --timeout=300s
-                    sudo -H -u ubuntu kubectl rollout status deployment/backend -n campus --timeout=300s
-                    sudo -H -u ubuntu kubectl rollout status deployment/frontend -n campus --timeout=300s
+                    kubectl apply -f k8s-rendered/namespace.yaml
+                    kubectl apply -f k8s-rendered/db-configmap.yaml
+                    kubectl apply -f k8s-rendered/db-secret.yaml
+                    kubectl apply -f k8s-rendered/db-deployment.yaml
+                    kubectl apply -f k8s-rendered/db-service.yaml
+                    kubectl apply -f k8s-rendered/backend-deployment.yaml
+                    kubectl apply -f k8s-rendered/backend-service.yaml
+                    kubectl apply -f k8s-rendered/frontend-deployment.yaml
+                    kubectl apply -f k8s-rendered/frontend-service.yaml
+                    kubectl rollout status deployment/db -n campus --timeout=300s
+                    kubectl rollout status deployment/backend -n campus --timeout=300s
+                    kubectl rollout status deployment/frontend -n campus --timeout=300s
+                    kubectl get pods -n campus -o wide
                 '''
             }
         }
 
-        stage('9 - Smoke Test') {
+        stage('10 - Smoke Test') {
             steps {
                 sh '''
+                    set -e
+                    . /var/lib/jenkins/cluster.env
                     check_url() {
                       url="$1"
                       name="$2"
@@ -153,22 +210,25 @@ pipeline {
                       echo "ERROR: $name never returned HTTP 200 within 3 minutes" >&2
                       return 1
                     }
-                    check_url "http://localhost:8082/app1_admin_president/login.php" "Admin/President login"
-                    check_url "http://localhost:8082/app2_student_member/login.php" "Student/Member login"
+                    check_url "$APP_BASE_URL/app1_admin_president/login.php" "Admin/President login"
+                    check_url "$APP_BASE_URL/app2_student_member/login.php" "Student/Member login"
                 '''
             }
         }
 
-        stage('10 - Selenium Tests') {
+        stage('11 - Selenium Tests') {
             steps {
                 script {
                     // Phase 5: test_campus.py is the full suite (banner T1/T2,
                     // logins T3/T4, events T5). test_smoke.py is kept only as
-                    // a fallback for checkouts that predate Phase 5.
+                    // a fallback for checkouts that predate Phase 5. The
+                    // base URL is the worker NodePort address from
+                    // cluster.env (private VPC address, reachable from
+                    // the Jenkins host); browsers use the public address.
                     if (fileExists('tests/selenium/test_campus.py')) {
-                        sh 'BASE_URL=http://localhost:8082 python3 tests/selenium/test_campus.py'
+                        sh 'set -e; . /var/lib/jenkins/cluster.env; BASE_URL="$APP_BASE_URL" python3 tests/selenium/test_campus.py'
                     } else if (fileExists('tests/selenium/test_smoke.py')) {
-                        sh 'BASE_URL=http://localhost:8082 python3 tests/selenium/test_smoke.py'
+                        sh 'set -e; . /var/lib/jenkins/cluster.env; BASE_URL="$APP_BASE_URL" python3 tests/selenium/test_smoke.py'
                     } else {
                         currentBuild.result = 'UNSTABLE'
                         echo 'No Selenium test found in tests/selenium yet. Stage skipped; build stays green.'
@@ -180,13 +240,18 @@ pipeline {
 
     post {
         always {
-            archiveArtifacts artifacts: 'reports/*.txt', allowEmptyArchive: true, fingerprint: true
+            archiveArtifacts artifacts: 'reports/*', allowEmptyArchive: true, fingerprint: true
             sh '''
-                sudo -H -u ubuntu kubectl get pods -n campus -o wide || true
-                sudo -H -u ubuntu kubectl get svc -n campus || true
+                export KUBECONFIG=/var/lib/jenkins/.kube/config
+                kubectl get pods -n campus -o wide || true
+                kubectl get svc -n campus || true
+                . /var/lib/jenkins/cluster.env
+                echo "App (Admin/President): $APP_URL_PUBLIC/app1_admin_president/"
+                echo "App (Student/Member): $APP_URL_PUBLIC/app2_student_member/"
+                echo "Grafana (monitoring instance): $GRAFANA_URL"
+                echo "SonarQube (monitoring instance): $SONARQUBE_URL"
+                echo "Prometheus (monitoring instance): $PROMETHEUS_URL"
                 IP=$(curl -s --max-time 5 http://169.254.169.254/latest/meta-data/public-ipv4 || echo "TARGET_PUBLIC_IP")
-                echo "App (Admin/President): http://$IP:8082/app1_admin_president/"
-                echo "App (Student/Member): http://$IP:8082/app2_student_member/"
                 echo "Jenkins: http://$IP:8080/job/Campus-DevOps-Pipeline/"
             '''
             echo "Build v${env.BUILD_NUMBER} finished: ${currentBuild.currentResult}"

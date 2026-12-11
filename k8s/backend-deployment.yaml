@@ -18,6 +18,12 @@ spec:
       labels:
         app: backend
     spec:
+      # Phase 8B: pinned to the worker labelled campus-stateful=true,
+      # together with db and frontend. The shared uploads hostPath
+      # volume is node-local, so all three Pods must share one node
+      # until shared storage (NFS/CSI) is added.
+      nodeSelector:
+        campus-stateful: "true"
       initContainers:
         - name: fix-uploads
           image: BACKEND_IMAGE_PLACEHOLDER

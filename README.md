@@ -5,6 +5,13 @@ web app, running on Minikube on a single AWS EC2 instance. Every push
 to this repository builds, scans, deploys, and verifies the app with
 no manual deployment step.
 
+Phase 8 (after the viva) replaces Minikube with a kubeadm cluster
+(1 control-plane node + 2 workers), moves Grafana, Prometheus,
+SonarQube and Trivy to a separate monitoring instance, and enforces
+the SonarQube quality gate and Trivy scan as build blockers. See
+the Phase 8 section below. Phases 1-7 describe the original
+Minikube build, kept as executed evidence.
+
 The application itself lives in a separate, read-only portfolio
 repository — this repository never modifies it. The pipeline clones
 it, applies an overlay and a patch script to a staging copy, builds
@@ -325,13 +332,53 @@ only — never reuse them for a real deployment.
   the schema was derived from the PHP queries, every overlay/patch
   decision, and the checks that were (and were not) run in Phase 1.
 
+## Phase 8: Viva amendments (kubeadm cluster, enforced gate, separate monitoring)
+
+After the viva, the instructor asked for four changes, delivered in
+two packs that keep Phases 1-7 intact as executed evidence:
+
+- **Phase 8A (Terraform + Ansible):** a real kubeadm cluster
+  (`campus-k8s-master` + `campus-k8s-worker-1/2`, worker count as
+  the `worker_count` variable, Kubernetes 1.30, Flannel, a private
+  image registry on the control plane) and a separate
+  `campus-monitoring-server` holding Grafana, Prometheus, SonarQube
+  and the Trivy server. Provisioned with `ansible-playbook -i
+  inventory.ini site-cluster.yml`. The old Minikube system on
+  `campus-devops-server` is left running as the fallback until the
+  first green Phase 8B build.
+- **Phase 8B (Jenkinsfile + Ansible):** the pipeline pushes images
+  to the private registry and deploys with a kubeconfig Ansible
+  copies to the Jenkins host (`/var/lib/jenkins/.kube/config`, plus
+  `/var/lib/jenkins/cluster.env` for the addresses). The SonarQube
+  scan waits for the quality gate, a dedicated Quality Gate stage
+  re-checks it through the API, and Trivy scans run against the
+  Trivy server with exit code 1 on HIGH/CRITICAL. A failing gate or
+  scan stops the build before any deploy stage. Trivy results are
+  archived as table reports, JSON, and a severity-count summary
+  (`reports/trivy-summary.md`).
+- **New addresses:** the app is reached at
+  `http://<WORKER_1_PUBLIC_IP>:30080/` (NodePort, no socat
+  forwarder); Grafana, SonarQube and Prometheus live on the
+  monitoring instance (`:3000`, `:9000`, `:9090`). Pipeline tests
+  use the worker's private address from `cluster.env`; browsers use
+  the public address.
+- **Stateful pin (honest limitation):** MySQL data and the shared
+  uploads directory are node-local `hostPath` volumes, so the db,
+  backend and frontend Pods are pinned with `nodeSelector:
+  campus-stateful=true` to the first worker, labelled by Ansible.
+  Worker 2 hosts system Pods (Flannel, kube-proxy,
+  kube-state-metrics) and is the failover node for stateless work.
+  Removing the pin needs shared storage (NFS/CSI) first.
+
 ## Team credits
 
 - **Ahmed Rehman** — DevOps pipeline, classifier-side FYP work, and
   this repository: <https://github.com/Ahmed-Rehman-360>
+- **Junaid Mehmood** — co-author of the Campus-Event-Management
+  application: <https://github.com/Junaidcodecrafter>
 
-The application in the portfolio repository is a project by
-Ahmed Rehman. This DevOps repository documents
+The application in the portfolio repository is a team project by
+Ahmed Rehman and Junaid Mehmood. This DevOps repository documents
 the CI/CD work around that application for a semester DevOps
 project at COMSATS Institute of Information Technology (CIIT), Wah
 campus.

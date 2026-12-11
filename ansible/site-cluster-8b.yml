@@ -1,0 +1,270 @@
+---
+# Amendment 2 (Phase 8B): connect Jenkins to the new cluster and the
+# separate monitoring instance, and complete the remote monitoring
+# scrape. Run from the ansible/ directory on the control machine:
+#   ansible-playbook -i inventory.ini site-cluster-8b.yml
+# Run ONLY after Phase 8A (site-cluster.yml) has completed: this
+# playbook reads the kubeconfig, the kube-state-metrics NodePort and
+# the SonarQube service that Phase 8A created. Run the plays in
+# order, in one invocation — the later plays read facts and tokens
+# the earlier plays produce, and the join/token facts do not survive
+# a separate run. Secrets live in ansible/group_vars/all.yml
+# (gitignored); only all.yml.example is committed to git. The
+# cAdvisor token and the SonarQube token are handled with no_log
+# and are written only to the hosts that need them, never to the
+# control machine or to git. If the monitoring instance is ever
+# rebuilt, re-run this playbook (not site-cluster.yml alone), or
+# Prometheus will reference a cAdvisor token file that no longer
+# exists. Expected duration: 10-20 minutes (mostly SonarQube token
+# handling and Prometheus scrape waits).
+- name: Create the SonarQube token for Jenkins (monitoring instance)
+  hosts: monitoring
+  become: true
+  tasks:
+    - name: Wait for SonarQube to report UP
+      ansible.builtin.uri:
+        url: http://localhost:9000/api/system/status
+        return_content: true
+      register: sonar_status_8b
+      until: sonar_status_8b.json is defined and sonar_status_8b.json.status == "UP"
+      retries: 18
+      delay: 10
+
+    - name: Generate a SonarQube token for Jenkins (name is fixed, so re-runs reuse it)
+      ansible.builtin.uri:
+        url: "http://localhost:9000/api/user_tokens/generate?name=campus-jenkins-token"
+        method: POST
+        user: "{{ sonar_admin_user }}"
+        password: "{{ sonar_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+        status_code: [200, 400]
+      register: sonar_token_result_8b
+      no_log: true
+      failed_when: false
+
+    - name: Revoke the existing token of the same name (only when generate said it already exists)
+      ansible.builtin.uri:
+        url: "http://localhost:9000/api/user_tokens/revoke?name=campus-jenkins-token"
+        method: POST
+        user: "{{ sonar_admin_user }}"
+        password: "{{ sonar_admin_password }}"
+        force_basic_auth: true
+        status_code: [204, 400, 404]
+      when: sonar_token_result_8b.status is defined and sonar_token_result_8b.status == 400
+      no_log: true
+      failed_when: false
+
+    - name: Generate the SonarQube token again after revoking the old one
+      ansible.builtin.uri:
+        url: "http://localhost:9000/api/user_tokens/generate?name=campus-jenkins-token"
+        method: POST
+        user: "{{ sonar_admin_user }}"
+        password: "{{ sonar_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+        status_code: [200]
+      register: sonar_token_retry_8b
+      when: sonar_token_result_8b.status is defined and sonar_token_result_8b.status == 400
+      no_log: true
+      failed_when: false
+
+    - name: Remember the SonarQube token (in memory only, never written to disk by this play)
+      ansible.builtin.set_fact:
+        sonar_token: "{{ sonar_token_result_8b.json.token | default(sonar_token_retry_8b.json.token | default('')) }}"
+      no_log: true
+      when: sonar_token_result_8b.json is defined or sonar_token_retry_8b.json is defined
+
+    - name: Warn when no token could be created through the API (manual fallback applies)
+      ansible.builtin.debug:
+        msg: "SonarQube token could not be created through the API (SonarQube may be forcing an admin password change). SonarQube itself is running; create the token in the SonarQube UI (My Account > Security), then add it in Jenkins as a Secret Text credential with ID sonar-token. See the Phase 8B troubleshooting section."
+      when: sonar_token is not defined or sonar_token | length == 0
+
+- name: Record the worker node hostnames (facts for the node-labelling play)
+  hosts: k8s_worker
+  become: true
+  tasks:
+    - name: Show this worker's Kubernetes node name (the EC2 hostname)
+      ansible.builtin.debug:
+        var: ansible_hostname
+
+- name: Label the stateful worker and create the monitoring scrape token (control plane)
+  hosts: k8s_master
+  become: true
+  tasks:
+    - name: Find the first worker node name
+      ansible.builtin.shell: >-
+        kubectl get nodes -l '!node-role.kubernetes.io/control-plane'
+        -o jsonpath='{.items[0].metadata.name}'
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: worker_node_name
+      changed_when: false
+
+    - name: Fail clearly if no worker node is joined yet
+      ansible.builtin.assert:
+        that:
+          - worker_node_name.stdout | trim | length > 0
+        fail_msg: "No worker node is joined to the cluster. Run site-cluster.yml (Phase 8A) to completion first; this playbook cannot label a node that does not exist."
+
+    - name: Label the first worker for the stateful app Pods (db, backend, frontend share node-local hostPath volumes)
+      ansible.builtin.shell: "kubectl label node {{ worker_node_name.stdout | trim }} campus-stateful=true --overwrite"
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: node_label
+      changed_when: "'not labeled' not in node_label.stdout"
+
+    - name: Confirm exactly one node carries the stateful label
+      ansible.builtin.shell: kubectl get nodes -l campus-stateful=true --no-headers | wc -l
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: stateful_node_count
+      changed_when: false
+
+    - name: Fail clearly if the stateful label did not land on exactly one node
+      ansible.builtin.assert:
+        that:
+          - stateful_node_count.stdout | trim == "1"
+        fail_msg: "Expected exactly 1 node labelled campus-stateful=true, found {{ stateful_node_count.stdout | trim }}. Check the label step above before deploying."
+
+    - name: Create the prometheus-remote ServiceAccount (idempotent apply)
+      ansible.builtin.shell: kubectl create serviceaccount prometheus-remote -n kube-system --dry-run=client -o yaml | kubectl apply -f -
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: sa_apply
+      changed_when: "'created' in sa_apply.stdout or 'configured' in sa_apply.stdout"
+
+    - name: Bind the scrape ServiceAccount to cluster-admin (lab scope, read-only metrics via the API proxy and kubelet)
+      ansible.builtin.shell: kubectl create clusterrolebinding prometheus-remote-admin --clusterrole=cluster-admin --serviceaccount=kube-system:prometheus-remote --dry-run=client -o yaml | kubectl apply -f -
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: crb_apply
+      changed_when: "'created' in crb_apply.stdout or 'configured' in crb_apply.stdout"
+
+    - name: Mint a long-lived token for the scrape ServiceAccount (in memory only)
+      ansible.builtin.shell: kubectl create token prometheus-remote -n kube-system --duration 8760h
+      become: true
+      become_user: ubuntu
+      become_flags: "-H"
+      environment:
+        HOME: /home/ubuntu
+        KUBECONFIG: /home/ubuntu/.kube/config
+      register: cadvisor_token_result
+      changed_when: false
+      no_log: true
+
+    - name: Remember the scrape token for the monitoring play
+      ansible.builtin.set_fact:
+        cadvisor_token: "{{ cadvisor_token_result.stdout | trim }}"
+      no_log: true
+
+- name: Complete the remote monitoring scrape (monitoring instance)
+  hosts: monitoring
+  become: true
+  pre_tasks:
+    - name: Fail clearly if the scrape token was not minted by the control-plane play
+      ansible.builtin.assert:
+        that:
+          - hostvars[groups['k8s_master'][0]].cadvisor_token is defined
+          - hostvars[groups['k8s_master'][0]].cadvisor_token | length > 0
+        fail_msg: "No cAdvisor scrape token is available. Run the full site-cluster-8b.yml playbook in order; do not run the monitoring play alone."
+
+    - name: Write the cAdvisor bearer token for Prometheus (secret, on this host only)
+      ansible.builtin.copy:
+        content: "{{ hostvars[groups['k8s_master'][0]].cadvisor_token }}"
+        dest: /etc/prometheus/cadvisor-token
+        owner: prometheus
+        group: prometheus
+        mode: "0600"
+      no_log: true
+
+  roles:
+    - monitoring_remote
+
+  post_tasks:
+    - name: Wait for the cAdvisor scrape target to report UP in Prometheus
+      ansible.builtin.uri:
+        url: http://localhost:9090/api/v1/targets?state=active
+        return_content: true
+      register: prometheus_targets
+      until: prometheus_targets.json.data.activeTargets | selectattr('labels.job', 'equalto', 'cadvisor') | selectattr('health', 'equalto', 'up') | list | length > 0
+      retries: 18
+      delay: 10
+
+- name: Give Jenkins cluster access and the SonarQube credential (Jenkins host)
+  hosts: jenkins
+  become: true
+  roles:
+    - cluster_access
+
+  post_tasks:
+    - name: Get Jenkins CSRF crumb for credential creation (from the control machine)
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[groups['campus'][0]].ansible_host }}:8080/crumbIssuer/api/json"
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: jenkins_crumb_8b
+      delegate_to: localhost
+      become: false
+      no_log: true
+      when: hostvars[groups['monitoring'][0]].sonar_token is defined and hostvars[groups['monitoring'][0]].sonar_token | length > 0
+
+    - name: Store the SonarQube token in Jenkins as credential sonar-token (from the control machine)
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[groups['campus'][0]].ansible_host }}:8080/scriptText"
+        method: POST
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        headers:
+          Jenkins-Crumb: "{{ jenkins_crumb_8b.json.crumb }}"
+        body_format: form-urlencoded
+        body:
+          script: >-
+            import com.cloudbees.plugins.credentials.CredentialsScope;
+            import com.cloudbees.plugins.credentials.domains.Domain;
+            import org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl;
+            def store = Jenkins.instance.getExtensionList('com.cloudbees.plugins.credentials.SystemCredentialsProvider')[0].getStore();
+            def existing = store.getCredentials(Domain.global()).find { it.id == 'sonar-token' };
+            def cred = new StringCredentialsImpl(CredentialsScope.GLOBAL, 'sonar-token', 'SonarQube token for Jenkins pipelines (monitoring instance)', hudson.util.Secret.fromString('{{ hostvars[groups['monitoring'][0]].sonar_token }}'));
+            if (existing != null) { store.updateCredentials(Domain.global(), existing, cred); } else { store.addCredentials(Domain.global(), cred); }
+            println('sonar-token credential saved');
+        status_code: [200]
+      delegate_to: localhost
+      become: false
+      no_log: true
+      failed_when: false
+      register: sonar_credential_result_8b
+      when: hostvars[groups['monitoring'][0]].sonar_token is defined and hostvars[groups['monitoring'][0]].sonar_token | length > 0
+
+    - name: Warn when the Jenkins credential could not be saved through the API
+      ansible.builtin.debug:
+        msg: "The sonar-token credential could not be saved through the Jenkins API (status {{ sonar_credential_result_8b.status | default('unknown') }}). Create it by hand in Jenkins: Manage Jenkins > Credentials > System > Global credentials > Add Credentials, kind Secret text, ID sonar-token, secret = the token from SonarQube (monitoring instance) My Account > Security."
+      when: sonar_credential_result_8b is defined and sonar_credential_result_8b.status is defined and sonar_credential_result_8b.status != 200
+
+    - name: Warn when no SonarQube token exists to store
+      ansible.builtin.debug:
+        msg: "No SonarQube token was minted, so no Jenkins credential was stored. Follow the manual fallback in the first play's warning, then re-run this playbook."
+      when: hostvars[groups['monitoring'][0]].sonar_token is not defined or hostvars[groups['monitoring'][0]].sonar_token | length == 0

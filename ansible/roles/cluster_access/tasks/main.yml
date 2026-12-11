@@ -1,0 +1,90 @@
+---
+# cluster_access: give the Jenkins user everything the Phase 8B
+# Jenkinsfile needs to reach the kubeadm cluster and the monitoring
+# instance, with nothing hardcoded in the Jenkinsfile itself. The
+# kubeconfig is copied from the control-plane node (the admin
+# credentials Ansible already placed in /home/ubuntu/.kube/config),
+# and the cluster addresses are written to /var/lib/jenkins/
+# cluster.env, which the Jenkinsfile sources. No secret is written
+# to either file: cluster.env holds only IPs and URLs, and the
+# kubeconfig file is mode 0600 owned by jenkins. If the cluster is
+# rebuilt, re-run site-cluster-8b.yml: the kubeconfig and the
+# addresses are regenerated from the new control plane.
+- name: Check that kubectl is installed on the Jenkins host (from Phase 3)
+  ansible.builtin.command: kubectl version --client
+  register: kubectl_client_check
+  changed_when: false
+  failed_when: false
+
+- name: Fail clearly if kubectl is missing on the Jenkins host
+  ansible.builtin.assert:
+    that:
+      - kubectl_client_check.rc == 0
+    fail_msg: "kubectl is not installed on the Jenkins host. It was installed by the Phase 3 minikube role; re-run site.yml on the control machine (it is idempotent) before running this playbook."
+
+- name: Check that Trivy is installed on the Jenkins host (from Phase 3)
+  ansible.builtin.command: trivy --version
+  register: trivy_client_check
+  changed_when: false
+  failed_when: false
+
+- name: Fail clearly if Trivy is missing on the Jenkins host
+  ansible.builtin.assert:
+    that:
+      - trivy_client_check.rc == 0
+    fail_msg: "Trivy is not installed on the Jenkins host. It was installed by the Phase 3 trivy role; re-run site.yml on the control machine (it is idempotent) before running this playbook."
+
+- name: Create the jenkins kubeconfig directory
+  ansible.builtin.file:
+    path: /var/lib/jenkins/.kube
+    state: directory
+    owner: jenkins
+    group: jenkins
+    mode: "0700"
+
+- name: Read the admin kubeconfig from the control-plane node (secret)
+  ansible.builtin.slurp:
+    src: /home/ubuntu/.kube/config
+  delegate_to: "{{ groups['k8s_master'][0] }}"
+  become: true
+  register: kubeconfig_b64
+  no_log: true
+
+- name: Write the kubeconfig for the jenkins user (secret, Jenkins host only)
+  ansible.builtin.copy:
+    content: "{{ kubeconfig_b64.content | b64decode }}"
+    dest: /var/lib/jenkins/.kube/config
+    owner: jenkins
+    group: jenkins
+    mode: "0600"
+  no_log: true
+
+- name: Prove the kubeconfig reaches the API server as the jenkins user
+  ansible.builtin.shell: kubectl --kubeconfig=/var/lib/jenkins/.kube/config get nodes
+  become: true
+  become_user: jenkins
+  register: kubectl_nodes_check
+  changed_when: false
+  failed_when: false
+
+- name: Fail clearly if Jenkins cannot reach the Kubernetes API
+  ansible.builtin.assert:
+    that:
+      - kubectl_nodes_check.rc == 0
+    fail_msg: "kubectl as the jenkins user cannot reach the API server. Check that the control-plane security group allows 6443 from the Jenkins host and that the kubeconfig was copied from the current control plane (re-run site-cluster-8b.yml after any cluster rebuild)."
+
+- name: Write the cluster addresses for the Jenkinsfile (IPs and URLs only, no secrets)
+  ansible.builtin.template:
+    src: cluster.env.j2
+    dest: /var/lib/jenkins/cluster.env
+    owner: jenkins
+    group: jenkins
+    mode: "0644"
+
+- name: Show the cluster addresses Jenkins will use
+  ansible.builtin.debug:
+    msg:
+      - "Registry: {{ hostvars[groups['k8s_master'][0]].private_ip }}:{{ registry_port | default(5000) }}"
+      - "SonarQube: http://{{ hostvars[groups['monitoring'][0]].private_ip }}:9000"
+      - "Trivy server: http://{{ hostvars[groups['monitoring'][0]].private_ip }}:8080"
+      - "App (pipeline tests): http://{{ hostvars[groups['k8s_worker'][0]].private_ip }}:30080"
