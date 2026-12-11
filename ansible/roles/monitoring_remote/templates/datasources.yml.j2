@@ -1,0 +1,24 @@
+# Managed by Ansible (monitoring_remote role). Two Prometheus
+# datasources with the SAME fixed UIDs as Phase 3, so the dashboard
+# JSON files work unchanged. Both now point at the single local
+# Prometheus on this monitoring instance: Prometheus-Jenkins-Server
+# is the default datasource (the Node Exporter Full dashboard uses
+# the default), and Prometheus-Pods feeds the Campus Pods Stats
+# dashboard from the kube-state-metrics scrape.
+apiVersion: 1
+datasources:
+  - name: Prometheus-Jenkins-Server
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    uid: prometheus-jenkins-server
+    isDefault: true
+    editable: true
+
+  - name: Prometheus-Pods
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    uid: prometheus-pods
+    isDefault: false
+    editable: true

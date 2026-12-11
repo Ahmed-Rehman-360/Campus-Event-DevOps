@@ -1,10 +1,15 @@
-# Phase 2: provision the single target server for the Campus Event
-# DevOps project. Terraform creates infrastructure ONLY: one EC2
-# instance, one security group, one generated SSH key pair, and (only
-# with use_elastic_ip=true) one Elastic IP. No software is installed
-# here — Ansible (Phase 3) installs Docker, Minikube, Jenkins, and the
-# monitoring tools on this instance. Run from the terraform/ directory
-# on the control machine (Terraform EC2, user ubuntu).
+# Phase 2 + Amendment 1 (Phase 8A): provision the single target server
+# for the Campus Event DevOps project, plus — added in Amendment 1 —
+# a real kubeadm Kubernetes cluster (1 control-plane node + a variable
+# number of worker nodes) and a separate monitoring instance. Terraform
+# creates infrastructure ONLY: EC2 instances, security groups, one
+# generated SSH key pair, and (only with use_elastic_ip=true) one
+# Elastic IP. No software is installed here — Ansible (Phase 3 for the
+# Jenkins host, site-cluster.yml in Amendment 1 for the new hosts)
+# installs the software. Run from the terraform/ directory on the
+# control machine (Terraform EC2, user ubuntu). The Amendment 1
+# resources only ADD instances; a plan against the Phase 2 state must
+# show additions, never replacements of campus-devops-server.
 
 provider "aws" {
   region = var.aws_region
@@ -138,6 +143,145 @@ resource "aws_security_group" "campus" {
   }
 }
 
+# Security group campus-k8s-sg (Amendment 1): the Kubernetes
+# cluster nodes. The API server (6443) and the private image registry
+# (5000) are reachable only from inside the VPC — the Jenkins host's
+# security group and the cluster nodes themselves — never from the
+# open internet. NodePort 30080 stays open to the internet, like the
+# old 8082 app port, because the browser and Selenium reach the app
+# there. Kubelet (10250) is cluster-internal only. Node-exporter
+# (9100) is scraped by Prometheus on the monitoring instance, so only
+# that security group may reach it.
+resource "aws_security_group" "campus_k8s" {
+  name        = "campus-k8s-sg"
+  description = "Campus Event DevOps: Kubernetes cluster (API, NodePort, registry, kubelet, node-exporter)"
+  vpc_id      = data.aws_vpc.default.id
+
+  ingress {
+    description = "SSH"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Kubernetes API server (Jenkins host and control machine reach it through the VPC; the Jenkins host is in campus-devops-sg)"
+    from_port       = 6443
+    to_port         = 6443
+    protocol        = "tcp"
+    security_groups = [aws_security_group.campus.id, aws_security_group.campus_k8s.id]
+  }
+
+  ingress {
+    description = "Private image registry (Jenkins host pushes, workers pull, all inside the VPC)"
+    from_port       = 5000
+    to_port         = 5000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.campus.id, aws_security_group.campus_k8s.id]
+  }
+
+  ingress {
+    description = "Kubelet (cluster nodes only)"
+    from_port       = 10250
+    to_port         = 10250
+    protocol        = "tcp"
+    security_groups = [aws_security_group.campus_k8s.id]
+  }
+
+  ingress {
+    description = "App NodePort 30080 (browser and Selenium)"
+    from_port   = 30080
+    to_port     = 30080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Node-exporter (scraped by Prometheus on the monitoring instance)"
+    from_port       = 9100
+    to_port         = 9100
+    protocol        = "tcp"
+    security_groups = [aws_security_group.campus_monitoring.id]
+  }
+
+  egress {
+    description = "All outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "campus-k8s-sg"
+  }
+}
+
+# Security group campus-monitoring-sg (Amendment 1): the separate
+# monitoring instance. Grafana (3000), SonarQube (9000) and Prometheus
+# (9090) stay open to the internet, like the old single-host ports, so
+# the browser reaches them. The Trivy server (8080) is reachable only
+# from the Jenkins host's security group: only Jenkins scans against
+# it, and it has no browser UI.
+resource "aws_security_group" "campus_monitoring" {
+  name        = "campus-monitoring-sg"
+  description = "Campus Event DevOps: separate monitoring instance (Grafana, SonarQube, Prometheus, Trivy server)"
+  vpc_id      = data.aws_vpc.default.id
+
+  ingress {
+    description = "SSH"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Grafana"
+    from_port   = 3000
+    to_port     = 3000
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "SonarQube"
+    from_port   = 9000
+    to_port     = 9000
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Prometheus"
+    from_port   = 9090
+    to_port     = 9090
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Trivy server (Jenkins host only)"
+    from_port       = 8080
+    to_port         = 8080
+    protocol        = "tcp"
+    security_groups = [aws_security_group.campus.id]
+  }
+
+  egress {
+    description = "All outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "campus-monitoring-sg"
+  }
+}
+
 # The one target server. associate_public_ip_address gives it a public
 # IP at launch (replaced by the Elastic IP below when use_elastic_ip
 # is true). delete_on_termination keeps a destroyed instance from
@@ -183,25 +327,128 @@ resource "aws_eip_association" "campus" {
 # attached, otherwise the public IP AWS assigned at launch.
 locals {
   server_ip = var.use_elastic_ip ? aws_eip.campus[0].public_ip : aws_instance.campus.public_ip
+
+  # Shared inventory values (Amendment 1). key_path is absolute so
+  # Ansible finds the key from any directory on the control machine.
+  # private_ip values are the VPC addresses the nodes use to talk to
+  # each other (Kubernetes API, registry, Prometheus scraping); the
+  # public IPs are used only for SSH from the control machine.
+  key_path             = "${path.module}/campus-devops-key.pem"
+  ssh_args             = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+  master_public_ip     = aws_instance.k8s_master.public_ip
+  master_private_ip    = aws_instance.k8s_master.private_ip
+  monitoring_public_ip = aws_instance.monitoring.public_ip
+}
+
+# Kubernetes control-plane node (Amendment 1). Same AMI, subnet, key
+# pair and disk as the Jenkins host; kubeadm needs at least 2 vCPUs,
+# which the default m7i-flex.large provides.
+resource "aws_instance" "k8s_master" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.cluster_instance_type
+  key_name                    = aws_key_pair.campus.key_name
+  subnet_id                   = data.aws_subnet.default.id
+  vpc_security_group_ids      = [aws_security_group.campus_k8s.id]
+  associate_public_ip_address = true
+
+  root_block_device {
+    volume_size           = var.volume_size
+    volume_type           = "gp3"
+    delete_on_termination = true
+  }
+
+  tags = {
+    Name = "campus-k8s-master"
+  }
+}
+
+# Kubernetes worker nodes (Amendment 1). count comes from
+# var.worker_count (default 2). Each worker gets a numbered Name tag;
+# the inventory lines below are built from this list in the same
+# order, so worker 1 is always campus-k8s-worker-1.
+resource "aws_instance" "k8s_worker" {
+  count                       = var.worker_count
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.cluster_instance_type
+  key_name                    = aws_key_pair.campus.key_name
+  subnet_id                   = data.aws_subnet.default.id
+  vpc_security_group_ids      = [aws_security_group.campus_k8s.id]
+  associate_public_ip_address = true
+
+  root_block_device {
+    volume_size           = var.volume_size
+    volume_type           = "gp3"
+    delete_on_termination = true
+  }
+
+  tags = {
+    Name = "campus-k8s-worker-${count.index + 1}"
+  }
+}
+
+# Separate monitoring instance (Amendment 1): Grafana, Prometheus,
+# SonarQube and the Trivy server. Same AMI, subnet, key pair and disk
+# as the other hosts; SonarQube's JVM heap is sized in its Ansible
+# role, not here.
+resource "aws_instance" "monitoring" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.monitoring_instance_type
+  key_name                    = aws_key_pair.campus.key_name
+  subnet_id                   = data.aws_subnet.default.id
+  vpc_security_group_ids      = [aws_security_group.campus_monitoring.id]
+  associate_public_ip_address = true
+
+  root_block_device {
+    volume_size           = var.volume_size
+    volume_type           = "gp3"
+    delete_on_termination = true
+  }
+
+  tags = {
+    Name = "campus-monitoring-server"
+  }
 }
 
 # Ansible inventory, generated automatically on every apply so it can
-# never go stale. The key path is absolute (path.module is the
-# terraform/ directory on the control machine, where Terraform and
-# Ansible both run), so Ansible finds the key no matter which directory
-# it is started from on that machine. StrictHostKeyChecking=no is a
-# lab-only convenience: the first Ansible run must not stop to ask
-# about an unknown host key. The inventory file itself is gitignored
-# (it contains the current public IP); it is regenerated by apply.
+# never go stale. The original [campus] host line is kept byte-for-byte
+# compatible with Phase 3 (same host name, same variables, plus a
+# private_ip value the new playbooks use); the new groups are added
+# below it. StrictHostKeyChecking=no is a lab-only convenience: the
+# first Ansible run must not stop to ask about an unknown host key.
+# The inventory file itself is gitignored (it contains current public
+# IPs); it is regenerated by apply. If any instance is stopped and
+# started, re-run `terraform apply` before Ansible: the public IPs in
+# this file are refreshed, and the private IPs in the cluster and
+# monitoring configuration follow automatically.
 resource "local_file" "inventory" {
-  content = join("\n", [
-    "[campus]",
-    "campus-devops-server ansible_host=${local.server_ip} ansible_user=ubuntu ansible_ssh_private_key_file=${path.module}/campus-devops-key.pem ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'",
-    "",
-    "[campus:vars]",
-    "ansible_python_interpreter=/usr/bin/python3",
-    "",
-  ])
+  content = join("\n", concat(
+    [
+      "[campus]",
+      "campus-devops-server ansible_host=${local.server_ip} ansible_user=ubuntu ansible_ssh_private_key_file=${local.key_path} ansible_ssh_common_args='${local.ssh_args}' private_ip=${aws_instance.campus.private_ip}",
+      "",
+      "[jenkins]",
+      "campus-devops-server",
+      "",
+      "[k8s_master]",
+      "campus-k8s-master ansible_host=${local.master_public_ip} ansible_user=ubuntu ansible_ssh_private_key_file=${local.key_path} ansible_ssh_common_args='${local.ssh_args}' private_ip=${local.master_private_ip}",
+      "",
+      "[k8s_worker]",
+    ],
+    [for idx, w in aws_instance.k8s_worker : "campus-k8s-worker-${idx + 1} ansible_host=${w.public_ip} ansible_user=ubuntu ansible_ssh_private_key_file=${local.key_path} ansible_ssh_common_args='${local.ssh_args}' private_ip=${w.private_ip}"],
+    [
+      "",
+      "[monitoring]",
+      "campus-monitoring-server ansible_host=${local.monitoring_public_ip} ansible_user=ubuntu ansible_ssh_private_key_file=${local.key_path} ansible_ssh_common_args='${local.ssh_args}' private_ip=${aws_instance.monitoring.private_ip}",
+      "",
+      "[k8s_cluster:children]",
+      "k8s_master",
+      "k8s_worker",
+      "",
+      "[all:vars]",
+      "ansible_python_interpreter=/usr/bin/python3",
+      "",
+    ],
+  ))
   filename        = "${path.module}/../ansible/inventory.ini"
   file_permission = "0644"
 }

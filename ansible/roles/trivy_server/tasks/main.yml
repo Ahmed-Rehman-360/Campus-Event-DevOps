@@ -1,0 +1,85 @@
+---
+# trivy_server: Trivy vulnerability scanner in SERVER mode on the
+# SEPARATE monitoring instance. Jenkins (Phase 8B) runs Trivy in
+# client mode against this server instead of scanning locally on
+# the Jenkins host, so scan results and the vulnerability database
+# live with the other quality/observability tools. The server has
+# no browser UI: "running" means the port answers and a client scan
+# works. The first client scan downloads the vulnerability database
+# and is slow; that download happens in Phase 8B, not here.
+- name: Install Trivy prerequisite packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+    state: present
+    update_cache: true
+
+- name: Download the Trivy GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://aquasecurity.github.io/trivy-repo/deb/public.key
+    dest: /tmp/trivy-public.key
+    mode: "0644"
+
+- name: Convert the Trivy GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /usr/share/keyrings/trivy-keyring.gpg /tmp/trivy-public.key
+  args:
+    creates: /usr/share/keyrings/trivy-keyring.gpg
+
+- name: Add the Trivy apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/trivy-keyring.gpg] https://aquasecurity.github.io/trivy-repo/deb noble main"
+    filename: trivy
+    state: present
+
+- name: Install Trivy
+  ansible.builtin.apt:
+    name: trivy
+    state: present
+    update_cache: true
+
+- name: Check the Trivy version
+  ansible.builtin.command: trivy --version
+  register: trivy_version
+  changed_when: false
+
+- name: Show the Trivy version
+  ansible.builtin.debug:
+    var: trivy_version.stdout_lines
+
+- name: Create the Trivy server cache directory
+  ansible.builtin.file:
+    path: /home/ubuntu/.cache/trivy
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0755"
+
+- name: Install the Trivy server systemd unit (enabled on boot)
+  ansible.builtin.template:
+    src: trivy-server.service.j2
+    dest: /etc/systemd/system/trivy-server.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart trivy-server
+
+- name: Enable and start the Trivy server (enabled on boot)
+  ansible.builtin.systemd:
+    name: trivy-server
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for the Trivy server port to listen (it has no health page; listening is the check)
+  ansible.builtin.shell: ss -tlnp | grep -q ':8080'
+  register: trivy_listening
+  until: trivy_listening.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Note the first-scan behaviour (vulnerability database download)
+  ansible.builtin.debug:
+    msg: "Trivy server is listening on port 8080 (Jenkins host only, via the security group). The first client scan in Phase 8B downloads the vulnerability database and takes several minutes; later scans reuse the server cache."

@@ -1,0 +1,19 @@
+# Managed by Ansible (trivy_server role). Trivy in server mode:
+# clients connect with `trivy image --server http://<host>:8080`.
+# Runs as ubuntu so the vulnerability-database cache lives under
+# /home/ubuntu/.cache/trivy and survives restarts.
+[Unit]
+Description=Trivy vulnerability scanner (server mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+ExecStart=/usr/bin/trivy server --listen 0.0.0.0:8080 --cache-dir /home/ubuntu/.cache/trivy
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

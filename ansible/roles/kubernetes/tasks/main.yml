@@ -1,0 +1,383 @@
+---
+# kubernetes: kubeadm cluster nodes (control-plane + workers).
+# Applied to the master first (kubeadm init), then to the workers
+# (kubeadm join) by site-cluster.yml. The common role is deliberately
+# NOT used here: it creates a 4 GiB swap file, and kubeadm refuses to
+# run with swap enabled. Swap is disabled in this role instead.
+# Only built-in Ansible modules plus the kubeadm/kubectl/Helm CLIs
+# installed here are used. No Galaxy collections are required.
+# Versions: kubeadm/kubelet/kubectl come from the pkgs.k8s.io
+# v1.30 repository and are held with apt-mark hold, so a later apt
+# upgrade cannot silently skew the cluster. containerd is the CRI;
+# Docker is NOT installed on cluster nodes by this role (the registry
+# role on the master adds Docker there only).
+- name: Install base packages for Kubernetes
+  ansible.builtin.apt:
+    name:
+      - curl
+      - wget
+      - git
+      - unzip
+      - apt-transport-https
+      - ca-certificates
+      - gnupg
+      - lsb-release
+      - software-properties-common
+      - python3
+      - socat
+      - conntrack
+    state: present
+    update_cache: true
+
+- name: Persist the kernel modules Kubernetes needs (overlay, br_netfilter)
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load the kernel modules now
+  ansible.builtin.shell: modprobe overlay && modprobe br_netfilter
+  changed_when: false
+
+- name: Persist the bridge and forwarding sysctls Kubernetes needs
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/k8s.conf
+    content: |
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward = 1
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Apply the sysctls now
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+
+- name: Disable swap now (kubeadm requires swap off)
+  ansible.builtin.command: swapoff -a
+  changed_when: false
+  failed_when: false
+
+- name: Remove the swap file entry from fstab so swap stays off after reboot
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^/swapfile'
+    state: absent
+
+- name: Remove the swap file itself if one exists
+  ansible.builtin.file:
+    path: /swapfile
+    state: absent
+
+- name: Create the apt keyrings directory for Docker (containerd source)
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download the Docker GPG key (ASCII form)
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /tmp/docker.asc
+    mode: "0644"
+
+- name: Convert the Docker GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc
+  args:
+    creates: /etc/apt/keyrings/docker.gpg
+
+- name: Add the Docker apt repository (containerd.io source)
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable"
+    filename: docker
+    state: present
+
+- name: Install containerd (the container runtime kubelet uses)
+  ansible.builtin.apt:
+    name: containerd.io
+    state: present
+    update_cache: true
+
+- name: Generate the default containerd config (only on first run)
+  ansible.builtin.shell: containerd config default > /etc/containerd/config.toml
+  args:
+    creates: /etc/containerd/config.toml
+
+- name: Use systemd cgroups in containerd (kubeadm requires this)
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: 'SystemdCgroup = false'
+    replace: 'SystemdCgroup = true'
+  notify: Restart containerd
+
+- name: Trust the private image registry on the control plane (insecure, VPC-only)
+  ansible.builtin.blockinfile:
+    path: /etc/containerd/config.toml
+    marker: "# {mark} ANSIBLE MANAGED: private image registry"
+    block: |
+      [plugins."io.containerd.grpc.v1.cri".registry.mirrors."{{ hostvars[groups['k8s_master'][0]].private_ip }}:{{ registry_port }}"]
+        endpoint = ["http://{{ hostvars[groups['k8s_master'][0]].private_ip }}:{{ registry_port }}"]
+      [plugins."io.containerd.grpc.v1.cri".registry.configs."{{ hostvars[groups['k8s_master'][0]].private_ip }}:{{ registry_port }}".tls]
+        insecure_skip_verify = true
+  notify: Restart containerd
+
+- name: Apply the containerd configuration before kubeadm runs
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start containerd (enabled on boot)
+  ansible.builtin.systemd:
+    name: containerd
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Download the Kubernetes apt key (ASCII form)
+  ansible.builtin.get_url:
+    url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
+    dest: /tmp/kubernetes-release.key
+    mode: "0644"
+
+- name: Convert the Kubernetes apt key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-release.key
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Add the Kubernetes apt repository (v1.30)
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/ /"
+    filename: kubernetes
+    state: present
+
+- name: Install kubeadm, kubelet and kubectl
+  ansible.builtin.apt:
+    name:
+      - kubeadm
+      - kubelet
+      - kubectl
+    state: present
+    update_cache: true
+
+- name: Hold the Kubernetes packages so apt upgrades cannot skew the cluster
+  ansible.builtin.shell: apt-mark hold kubeadm kubelet kubectl
+  changed_when: false
+
+- name: Enable kubelet on boot (kubeadm init/join starts it; it crash-loops until then, which is expected)
+  ansible.builtin.systemd:
+    name: kubelet
+    enabled: true
+
+- name: Install and start the node-exporter (scraped by Prometheus on the monitoring instance)
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+
+- name: Enable and start the node-exporter (enabled on boot)
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    enabled: true
+    state: started
+
+# --- Control-plane only -------------------------------------------------
+- name: Check whether this control plane is already initialized
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: kubeadm_initialized
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Initialize the control plane with kubeadm (only on first run)
+  ansible.builtin.shell: >-
+    kubeadm init
+    --pod-network-cidr={{ k8s_pod_cidr }}
+    --apiserver-advertise-address={{ private_ip }}
+    --control-plane-endpoint={{ private_ip }}:6443
+  register: kubeadm_init
+  changed_when: kubeadm_init.rc == 0
+  when:
+    - inventory_hostname in groups['k8s_master']
+    - not kubeadm_initialized.stat.exists
+
+- name: Create the ubuntu kubeconfig directory
+  ansible.builtin.file:
+    path: /home/ubuntu/.kube
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0755"
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Give ubuntu a kubeconfig copy of the admin credentials
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: /home/ubuntu/.kube/config
+    remote_src: true
+    owner: ubuntu
+    group: ubuntu
+    mode: "0600"
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Check whether the Flannel DaemonSet already exists
+  ansible.builtin.shell: kubectl get daemonset -n kube-flannel kube-flannel-ds
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: flannel_installed
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Install Flannel (pod network, only if not already installed)
+  ansible.builtin.shell: "kubectl apply -f {{ flannel_manifest_url }}"
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: flannel_apply
+  changed_when: "'created' in flannel_apply.stdout or 'configured' in flannel_apply.stdout"
+  when:
+    - inventory_hostname in groups['k8s_master']
+    - flannel_installed.rc != 0
+
+- name: Wait for CoreDNS to become Ready (proves the pod network works)
+  ansible.builtin.shell: kubectl -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=300s
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+    KUBECONFIG: /home/ubuntu/.kube/config
+  changed_when: false
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Download the Helm GPG key (ASCII form, corrected helm-debian URL)
+  ansible.builtin.get_url:
+    url: "{{ helm_gpg_url }}"
+    dest: /tmp/helm.asc
+    mode: "0644"
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Convert the Helm GPG key to a keyring file
+  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/helm.gpg /tmp/helm.asc
+  args:
+    creates: /etc/apt/keyrings/helm.gpg
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Add the Helm apt repository (corrected helm-debian repository)
+  ansible.builtin.apt_repository:
+    repo: "{{ helm_apt_repo }}"
+    filename: helm-stable-debian
+    state: present
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Install Helm (control plane only, for kube-state-metrics)
+  ansible.builtin.apt:
+    name: helm
+    state: present
+    update_cache: true
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Add the Prometheus community Helm chart repository (as ubuntu)
+  ansible.builtin.shell: helm repo add prometheus-community https://prometheus-community.github.io/helm-charts 2>&1 || true
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  changed_when: false
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Update Helm chart repositories (as ubuntu)
+  ansible.builtin.shell: helm repo update
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+  changed_when: false
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Install kube-state-metrics with Helm (NodePort, for the remote Prometheus)
+  ansible.builtin.shell: >-
+    helm upgrade --install kube-state-metrics prometheus-community/kube-state-metrics
+    --namespace kube-system
+    --set service.type=NodePort
+    --wait --timeout 5m
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: helm_ksm
+  changed_when: "'STATUS: deployed' in helm_ksm.stdout"
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Read the kube-state-metrics NodePort assigned by Kubernetes
+  ansible.builtin.shell: kubectl -n kube-system get svc kube-state-metrics -o jsonpath='{.spec.ports[0].nodePort}'
+  become: true
+  become_user: ubuntu
+  become_flags: "-H"
+  environment:
+    HOME: /home/ubuntu
+    KUBECONFIG: /home/ubuntu/.kube/config
+  register: ksm_nodeport_result
+  changed_when: false
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Remember the kube-state-metrics NodePort for the monitoring play
+  ansible.builtin.set_fact:
+    ksm_nodeport: "{{ ksm_nodeport_result.stdout | trim }}"
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Fail clearly if kube-state-metrics did not get a NodePort
+  ansible.builtin.assert:
+    that:
+      - ksm_nodeport | int > 30000
+    fail_msg: "kube-state-metrics NodePort is '{{ ksm_nodeport }}', expected a NodePort above 30000. Check the Helm install in the kubernetes role."
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Create a fresh join token and print the join command (in memory only)
+  ansible.builtin.shell: kubeadm token create --print-join-command
+  register: join_command_result
+  changed_when: false
+  no_log: true
+  when: inventory_hostname in groups['k8s_master']
+
+- name: Remember the join command for the worker play
+  ansible.builtin.set_fact:
+    join_command: "{{ join_command_result.stdout | trim }}"
+  no_log: true
+  when: inventory_hostname in groups['k8s_master']
+
+# --- Workers only --------------------------------------------------------
+- name: Check whether this worker is already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: worker_joined
+  when: inventory_hostname in groups['k8s_worker']
+
+- name: Fail clearly if the master play did not produce a join command
+  ansible.builtin.assert:
+    that:
+      - hostvars[groups['k8s_master'][0]].join_command is defined
+      - hostvars[groups['k8s_master'][0]].join_command | length > 0
+    fail_msg: "No join command is available from the control plane. Run the full site-cluster.yml playbook in order; do not run the worker play alone, and do not re-run only the worker play after the master was rebuilt without re-running the master play first (tokens expire after 24 hours)."
+  when: inventory_hostname in groups['k8s_worker']
+
+- name: Join this worker to the cluster (only if not already joined)
+  ansible.builtin.shell: "{{ hostvars[groups['k8s_master'][0]].join_command }}"
+  register: kubeadm_join
+  changed_when: kubeadm_join.rc == 0
+  no_log: true
+  when:
+    - inventory_hostname in groups['k8s_worker']
+    - not worker_joined.stat.exists

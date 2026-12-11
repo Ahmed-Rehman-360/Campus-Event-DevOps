@@ -1,0 +1,6 @@
+---
+- name: Restart trivy-server
+  ansible.builtin.systemd:
+    name: trivy-server
+    state: restarted
+    daemon_reload: true

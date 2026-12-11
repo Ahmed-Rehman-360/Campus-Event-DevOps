@@ -43,3 +43,41 @@ variable "use_elastic_ip" {
   type        = bool
   default     = false
 }
+
+# Amendment 1 (Phase 8A): a real kubeadm cluster and a separate
+# monitoring instance. The original campus-devops-server (Jenkins
+# host) is unchanged; the three resources below are ADDED alongside
+# it. Nothing in Phase 2 is renamed, so a plain `terraform plan`
+# shows only additions, never replacements of the existing server.
+variable "worker_count" {
+  description = "Number of Kubernetes worker nodes. Default 2 (the lab pattern: 1 master + 2 workers). Set to 1 with -var=\"worker_count=1\" if AWS reports a vCPU limit or to conserve credits; the cluster still proves scheduling on a separate worker node."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.worker_count >= 1 && var.worker_count <= 3
+    error_message = "worker_count must be 1, 2, or 3."
+  }
+}
+
+variable "cluster_instance_type" {
+  description = "EC2 type for the Kubernetes control-plane (master) and worker nodes. Same default as the Jenkins host; kubeadm needs at least 2 vCPUs per node, which m7i-flex.large provides."
+  type        = string
+  default     = "m7i-flex.large"
+
+  validation {
+    condition     = contains(["m7i-flex.large", "m7i-flex.xlarge"], var.cluster_instance_type)
+    error_message = "cluster_instance_type must be m7i-flex.large (default) or m7i-flex.xlarge."
+  }
+}
+
+variable "monitoring_instance_type" {
+  description = "EC2 type for campus-monitoring-server (Grafana, Prometheus, SonarQube, Trivy server). Same default as the Jenkins host: SonarQube needs its JVM heap plus room for Prometheus and Grafana on the same host."
+  type        = string
+  default     = "m7i-flex.large"
+
+  validation {
+    condition     = contains(["m7i-flex.large", "m7i-flex.xlarge"], var.monitoring_instance_type)
+    error_message = "monitoring_instance_type must be m7i-flex.large (default) or m7i-flex.xlarge."
+  }
+}

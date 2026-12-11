@@ -1,0 +1,52 @@
+---
+# registry: private Docker image registry on the control-plane node.
+# Runs as a Docker container (the docker role runs before this role in
+# site-cluster.yml). Jenkins pushes built images here in Phase 8B and
+# the workers pull them over the private VPC address. No
+# authentication in this lab: the campus-k8s security group, not a
+# password, restricts who can reach port 5000. Registry data lives in
+# /data/registry on the control-plane host; if the host is destroyed
+# the images are rebuilt by the next Jenkins build — nothing is
+# backed up separately.
+- name: Create the registry data directory on the host
+  ansible.builtin.file:
+    path: /data/registry
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check whether the registry container already exists
+  ansible.builtin.shell: docker container inspect campus-registry
+  register: registry_container
+  changed_when: false
+  failed_when: false
+
+- name: Start the registry container (only if it does not exist yet)
+  ansible.builtin.shell: >-
+    docker run -d --name campus-registry --restart unless-stopped
+    -p {{ registry_port }}:5000
+    -v /data/registry:/var/lib/registry
+    registry:2
+  when: registry_container.rc != 0
+  register: registry_run
+
+- name: Start the registry container if it exists but is stopped
+  ansible.builtin.shell: docker start campus-registry
+  when: registry_container.rc == 0
+  register: registry_start
+  changed_when: registry_start.rc == 0
+  failed_when: false
+
+- name: Wait for the registry to answer on its API endpoint
+  ansible.builtin.uri:
+    url: "http://localhost:{{ registry_port }}/v2/"
+    status_code: [200]
+  register: registry_health
+  until: registry_health.status == 200
+  retries: 6
+  delay: 5
+
+- name: Print the private registry address (Jenkins pushes here in Phase 8B)
+  ansible.builtin.debug:
+    msg: "Private registry: http://{{ private_ip }}:{{ registry_port }}/v2/ — reachable only inside the VPC."
