@@ -11,6 +11,8 @@
 # `minikube image load` — no registry.
 FROM nginx:alpine
 
+RUN apk update && apk upgrade --no-cache
+
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY app1_admin_president/assets/ /usr/share/nginx/html/app1_admin_president/assets/
 COPY app2_student_member/assets/ /usr/share/nginx/html/app2_student_member/assets/
