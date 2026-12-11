@@ -116,28 +116,28 @@ pipeline {
                     trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src
                     trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src
                     python3 - <<'PY'
-                    import json
-                    rows = []
-                    for name, path in [("Backend image", "reports/trivy-backend-image.json"), ("Frontend image", "reports/trivy-frontend-image.json"), ("Source tree", "reports/trivy-app-src-fs.json")]:
-                        counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
-                        total = 0
-                        try:
-                            data = json.load(open(path))
-                            for result in data.get("Results", []):
-                                for vuln in result.get("Vulnerabilities") or []:
-                                    sev = vuln.get("Severity", "UNKNOWN")
-                                    counts[sev] = counts.get(sev, 0) + 1
-                                    total += 1
-                        except FileNotFoundError:
-                            pass
-                        rows.append((name, total, counts))
-                    with open("reports/trivy-summary.md", "w") as f:
-                        f.write("# Trivy summary - all severities counted; the gate fails on HIGH or CRITICAL\n\n")
-                        f.write("| Target | Total | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN |\n|---|---|---|---|---|---|---|\n")
-                        for name, total, counts in rows:
-                            f.write(f"| {name} | {total} | {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['UNKNOWN']} |\n")
-                        f.write("\nGate: the build fails if any HIGH or CRITICAL finding is present in an image scan or the filesystem scan. Totals count every severity.\n")
-                    print(open("reports/trivy-summary.md").read())
+import json
+rows = []
+for name, path in [("Backend image", "reports/trivy-backend-image.json"), ("Frontend image", "reports/trivy-frontend-image.json"), ("Source tree", "reports/trivy-app-src-fs.json")]:
+    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+    total = 0
+    try:
+        data = json.load(open(path))
+        for result in data.get("Results", []):
+            for vuln in result.get("Vulnerabilities") or []:
+                sev = vuln.get("Severity", "UNKNOWN")
+                counts[sev] = counts.get(sev, 0) + 1
+                total += 1
+    except FileNotFoundError:
+        pass
+    rows.append((name, total, counts))
+with open("reports/trivy-summary.md", "w") as f:
+    f.write("# Trivy summary - all severities counted; the gate fails on HIGH or CRITICAL\n\n")
+    f.write("| Target | Total | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN |\n|---|---|---|---|---|---|---|\n")
+    for name, total, counts in rows:
+        f.write(f"| {name} | {total} | {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['UNKNOWN']} |\n")
+    f.write("\nGate: the build fails if any HIGH or CRITICAL finding is present in an image scan or the filesystem scan. Totals count every severity.\n")
+print(open("reports/trivy-summary.md").read())
                     PY
                     ls -l reports/
                 '''
