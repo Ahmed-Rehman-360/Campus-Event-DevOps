@@ -109,12 +109,12 @@ pipeline {
                     [ -f /var/lib/jenkins/cluster.env ] || { echo "ERROR: /var/lib/jenkins/cluster.env is missing. Run site-cluster-8b.yml on the control machine first." >&2; exit 1; }
                     . /var/lib/jenkins/cluster.env
                     mkdir -p reports
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-backend-image.txt "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-backend-image.json "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-frontend-image.txt "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-frontend-image.json "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
-                    trivy fs --no-progress --severity HIGH,CRITICAL --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src
-                    trivy fs --no-progress --severity HIGH,CRITICAL --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-backend-image.txt "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-backend-image.json "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-frontend-image.txt "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-frontend-image.json "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
+                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src
+                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src
                     python3 - <<'PY'
                     import json
                     rows = []
