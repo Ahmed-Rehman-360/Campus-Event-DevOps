@@ -129,13 +129,13 @@
 
 - name: Download the latest revision of dashboard 1860
   ansible.builtin.get_url:
-    url: "https://grafana.com/api/dashboards/1860/revisions/{{ (grafana_1860_revisions.json | sort(attribute='revision') | last).revision }}/download"
+    url: "https://grafana.com/api/dashboards/1860/revisions/{{ (((grafana_1860_revisions.json if grafana_1860_revisions.json is mapping else (grafana_1860_revisions.json | from_json))['items'] | sort(attribute='revision') | last).revision) }}/download"
     dest: /tmp/node-exporter-1860.json
     mode: "0644"
 
 - name: Extract the dashboard object from the Grafana.com wrapper file
   ansible.builtin.shell: >-
-    python3 -c "import json; data=json.load(open('/tmp/node-exporter-1860.json')); json.dump(data['dashboard'], open('/etc/grafana/provisioning/dashboards/json/node-exporter-full.json', 'w'), indent=2)"
+    python3 -c "import json; data=json.load(open('/tmp/node-exporter-1860.json')); dash=data.get('dashboard', data) if isinstance(data, dict) else data; json.dump(dash, open('/etc/grafana/provisioning/dashboards/json/node-exporter-full.json', 'w'), indent=2)"
   args:
     creates: /etc/grafana/provisioning/dashboards/json/node-exporter-full.json
   notify: Restart grafana
@@ -168,6 +168,17 @@
   delay: 10
 
 - name: Set the Grafana admin password from group_vars (grafana.ini only applies on first start, so this makes re-runs correct too)
-  ansible.builtin.shell: /usr/sbin/grafana-cli admin reset-admin-password '{{ grafana_admin_password }}'
+  become: true
+  environment:
+    HOME: /tmp
+  ansible.builtin.shell: |
+    set -e
+    if command -v grafana >/dev/null 2>&1; then
+      grafana cli --homepath=/usr/share/grafana --config=/etc/grafana/grafana.ini admin reset-admin-password '''{{ grafana_admin_password }}'''
+    else
+      /usr/sbin/grafana-cli --homepath=/usr/share/grafana --config=/etc/grafana/grafana.ini admin reset-admin-password '''{{ grafana_admin_password }}'''
+    fi
+  args:
+    chdir: /usr/share/grafana
   changed_when: false
   no_log: true
