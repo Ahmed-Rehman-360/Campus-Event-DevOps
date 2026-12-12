@@ -166,27 +166,43 @@ resource "aws_security_group" "campus_k8s" {
   }
 
   ingress {
-    description = "Kubernetes API server (Jenkins host and control machine reach it through the VPC; the Jenkins host is in campus-devops-sg)"
+    description = "Kubernetes API server from Jenkins host"
     from_port       = 6443
     to_port         = 6443
     protocol        = "tcp"
-    security_groups = [aws_security_group.campus.id, aws_security_group.campus_k8s.id]
+    security_groups = [aws_security_group.campus.id]
   }
 
   ingress {
-    description = "Private image registry (Jenkins host pushes, workers pull, all inside the VPC)"
+    description = "Kubernetes API server within cluster"
+    from_port   = 6443
+    to_port     = 6443
+    protocol    = "tcp"
+    self        = true
+  }
+
+  ingress {
+    description = "Private image registry from Jenkins host"
     from_port       = 5000
     to_port         = 5000
     protocol        = "tcp"
-    security_groups = [aws_security_group.campus.id, aws_security_group.campus_k8s.id]
+    security_groups = [aws_security_group.campus.id]
+  }
+
+  ingress {
+    description = "Private image registry within cluster"
+    from_port   = 5000
+    to_port     = 5000
+    protocol    = "tcp"
+    self        = true
   }
 
   ingress {
     description = "Kubelet (cluster nodes only)"
-    from_port       = 10250
-    to_port         = 10250
-    protocol        = "tcp"
-    security_groups = [aws_security_group.campus_k8s.id]
+    from_port   = 10250
+    to_port     = 10250
+    protocol    = "tcp"
+    self        = true
   }
 
   ingress {
