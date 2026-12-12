@@ -104,60 +104,60 @@ pipeline {
 
         stage('7 - Trivy Scan (Enforced)') {
             steps {
-                sh '''
+                                sh '''
                     set -e
                     [ -f /var/lib/jenkins/cluster.env ] || { echo "ERROR: /var/lib/jenkins/cluster.env is missing. Run site-cluster-8b.yml on the control machine first." >&2; exit 1; }
                     . /var/lib/jenkins/cluster.env
                     mkdir -p reports
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-backend-image.txt "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-backend-image.json "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-frontend-image.txt "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
-                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-frontend-image.json "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER"
-                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src
-                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src
+                    TRIVY_FAIL=0
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-backend-image.txt "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER" || TRIVY_FAIL=1
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-backend-image.json "$REGISTRY_HOST/campus-backend:v$BUILD_NUMBER" || TRIVY_FAIL=1
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-frontend-image.txt "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER" || TRIVY_FAIL=1
+                    trivy image --server "$TRIVY_SERVER" --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-frontend-image.json "$REGISTRY_HOST/campus-frontend:v$BUILD_NUMBER" || TRIVY_FAIL=1
+                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table -o reports/trivy-app-src-fs.txt app-src || TRIVY_FAIL=1
+                    trivy fs --no-progress --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format json -o reports/trivy-app-src-fs.json app-src || TRIVY_FAIL=1
                     python3 - <<'PY'
 import json
-
-rows = []
-for name, path in [
+targets = [
     ("Backend image", "reports/trivy-backend-image.json"),
     ("Frontend image", "reports/trivy-frontend-image.json"),
     ("Source tree", "reports/trivy-app-src-fs.json"),
-]:
-    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
-    total = 0
-    try:
-        with open(path) as fh:
-            data = json.load(fh)
-        for result in data.get("Results", []):
-            for vuln in result.get("Vulnerabilities") or []:
-                sev = vuln.get("Severity", "UNKNOWN")
-                counts[sev] = counts.get(sev, 0) + 1
-                total += 1
-    except FileNotFoundError:
-        pass
-    rows.append((name, total, counts))
-
-lines = [
-    "# Trivy summary - all severities counted; the gate fails on HIGH or CRITICAL",
-    "",
-    "| Target | Total | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN |",
-    "|---|---|---|---|---|---|---|",
 ]
-for name, total, counts in rows:
-    lines.append(
-        f"| {name} | {total} | {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['UNKNOWN']} |"
-    )
+lines = []
+lines.append("# Trivy summary")
 lines.append("")
-lines.append("Gate: the build fails if any HIGH or CRITICAL finding is present in an image scan or the filesystem scan. Totals count every severity.")
-
+lines.append("Scans used --severity HIGH,CRITICAL --ignore-unfixed, so this table counts only fixed HIGH/CRITICAL vulnerabilities. MEDIUM and LOW are not scanned in this stage.")
+lines.append("")
+lines.append("| Target | CRITICAL | HIGH | Total |")
+lines.append("|---|---|---|---|")
+missing = []
+for name, path in targets:
+    critical = 0
+    high = 0
+    try:
+        data = json.load(open(path))
+    except FileNotFoundError:
+        missing.append(name)
+        data = {"Results": []}
+    for result in data.get("Results", []) or []:
+        for vuln in result.get("Vulnerabilities") or []:
+            severity = vuln.get("Severity", "UNKNOWN")
+            if severity == "CRITICAL":
+                critical += 1
+            elif severity == "HIGH":
+                high += 1
+    lines.append("| " + name + " | " + str(critical) + " | " + str(high) + " | " + str(critical + high) + " |")
+if missing:
+    lines.append("")
+    lines.append("Missing report files (scan did not complete; see console): " + ", ".join(missing) + ".")
+lines.append("")
+lines.append("Gate: the build fails if any HIGH or CRITICAL finding is present. A zero in this table means zero under the scan filter above, not zero of every severity.")
 with open("reports/trivy-summary.md", "w") as out:
-    out.write("\n".join(lines) + "\n")
-
-with open("reports/trivy-summary.md") as out:
-    print(out.read())
+    out.write(chr(10).join(lines) + chr(10))
+print(chr(10).join(lines))
 PY
                     ls -l reports/
+                    if [ "$TRIVY_FAIL" != "0" ]; then echo "ERROR: Trivy found HIGH/CRITICAL findings; deployment blocked." >&2; exit 1; fi
                 '''
             }
         }
