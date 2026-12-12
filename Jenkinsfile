@@ -152,13 +152,11 @@ lines.append("")
 lines.append("Gate: the build fails if any HIGH or CRITICAL finding is present in an image scan or the filesystem scan. Totals count every severity.")
 
 with open("reports/trivy-summary.md", "w") as out:
-    out.write("
-".join(lines) + "
-")
+    out.write("\n".join(lines) + "\n")
 
 with open("reports/trivy-summary.md") as out:
     print(out.read())
-                    PY
+PY
                     ls -l reports/
                 '''
             }
