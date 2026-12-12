@@ -166,7 +166,7 @@ resource "aws_security_group" "campus_k8s" {
   }
 
   ingress {
-    description = "Kubernetes API server from Jenkins host"
+    description     = "Kubernetes API server from Jenkins host"
     from_port       = 6443
     to_port         = 6443
     protocol        = "tcp"
@@ -182,7 +182,7 @@ resource "aws_security_group" "campus_k8s" {
   }
 
   ingress {
-    description = "Private image registry from Jenkins host"
+    description     = "Private image registry from Jenkins host"
     from_port       = 5000
     to_port         = 5000
     protocol        = "tcp"
@@ -204,6 +204,13 @@ resource "aws_security_group" "campus_k8s" {
     protocol    = "tcp"
     self        = true
   }
+  ingress {
+    description = "Flannel VXLAN pod network (cluster nodes only)"
+    from_port   = 8472
+    to_port     = 8472
+    protocol    = "udp"
+    self        = true
+  }
 
   ingress {
     description = "App NodePort 30080 (browser and Selenium)"
@@ -214,7 +221,7 @@ resource "aws_security_group" "campus_k8s" {
   }
 
   ingress {
-    description = "Node-exporter (scraped by Prometheus on the monitoring instance)"
+    description     = "Node-exporter (scraped by Prometheus on the monitoring instance)"
     from_port       = 9100
     to_port         = 9100
     protocol        = "tcp"
@@ -278,7 +285,7 @@ resource "aws_security_group" "campus_monitoring" {
   }
 
   ingress {
-    description = "Trivy server (Jenkins host only)"
+    description     = "Trivy server (Jenkins host only)"
     from_port       = 8080
     to_port         = 8080
     protocol        = "tcp"
